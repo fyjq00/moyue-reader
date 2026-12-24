@@ -1,0 +1,84 @@
+package com.moyue.reader.domain.repository
+
+import android.net.Uri
+import com.moyue.reader.domain.model.Book
+import com.moyue.reader.domain.model.BookCollection
+import com.moyue.reader.domain.model.Bookmark
+import com.moyue.reader.domain.model.Chapter
+import com.moyue.reader.domain.model.SearchHistory
+import com.moyue.reader.domain.model.SearchQuery
+import com.moyue.reader.domain.model.SearchState
+import kotlinx.coroutines.flow.Flow
+import java.io.File
+import java.io.InputStream
+
+interface BookRepository {
+
+    fun observeBooks(): Flow<List<Book>>
+
+    fun observeBook(bookId: String): Flow<Book?>
+
+    suspend fun getBook(bookId: String): Book?
+
+    fun observeCollections(): Flow<List<BookCollection>>
+
+    suspend fun createCollection(name: String): BookCollection
+
+    suspend fun renameCollection(collectionId: String, newName: String)
+
+    suspend fun deleteCollection(collectionId: String)
+
+    suspend fun moveBookToCollection(bookId: String, collectionId: String?)
+
+    suspend fun moveBooksToCollection(bookIds: List<String>, collectionId: String?)
+
+    suspend fun importBook(
+        inputStream: InputStream,
+        fileName: String,
+        customChapterRegex: String? = null,
+    ): Book
+
+    suspend fun importBook(
+        uri: Uri,
+        customChapterRegex: String? = null,
+    ): Book
+
+    suspend fun importBook(
+        file: File,
+        customChapterRegex: String? = null,
+    ): Book
+
+    fun observeChapters(bookId: String): Flow<List<Chapter>>
+
+    suspend fun getChapters(bookId: String): List<Chapter>
+
+    suspend fun getChapterContent(bookId: String, chapterIndex: Int): String
+
+    suspend fun getChapterContent(chapter: Chapter): String
+
+    suspend fun updateReadingProgress(bookId: String, chapterIndex: Int, charOffset: Int)
+
+    suspend fun toggleBookSimplifiedOverride(bookId: String, override: Boolean?)
+
+    suspend fun reparseTxtChapters(bookId: String, customRegex: String?): List<Chapter>
+
+    suspend fun deleteBook(bookId: String)
+
+    fun observeBookmarks(bookId: String): Flow<List<Bookmark>>
+
+    suspend fun getBookmarks(bookId: String): List<Bookmark>
+
+    suspend fun addBookmark(bookmark: Bookmark): Long
+
+    suspend fun deleteBookmark(bookmarkId: Long)
+
+    fun observeSearchHistory(bookId: String, limit: Int = 20): Flow<List<SearchHistory>>
+
+    suspend fun saveSearchHistory(bookId: String, keyword: String)
+
+    suspend fun deleteSearchHistoryItem(id: Long)
+
+    suspend fun clearSearchHistory(bookId: String)
+
+    fun searchInBook(query: SearchQuery): Flow<SearchState>
+}

@@ -1,0 +1,446 @@
+package com.moyue.reader.data.repository
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.room.withTransaction
+import com.moyue.reader.core.parser.BookParser
+import com.moyue.reader.core.search.BookSearchEngine
+import com.moyue.reader.core.storage.BookContentStore
+import com.moyue.reader.data.local.MoYueDatabase
+import com.moyue.reader.data.local.entity.BookCollectionEntity
+import com.moyue.reader.data.local.entity.BookEntity
+import com.moyue.reader.data.local.toDomain
+import com.moyue.reader.data.local.toEntity
+import com.moyue.reader.domain.model.Book
+import com.moyue.reader.domain.model.BookCollection
+import com.moyue.reader.domain.model.BookFormat
+import com.moyue.reader.domain.model.Bookmark
+import com.moyue.reader.domain.model.Chapter
+import com.moyue.reader.domain.model.SearchHistory
+import com.moyue.reader.domain.model.SearchQuery
+import com.moyue.reader.domain.model.SearchState
+import com.moyue.reader.domain.repository.BookRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.InputStream
+import java.util.UUID
+
+class BookRepositoryImpl(
+    private val context: Context,
+    private val database: MoYueDatabase,
+    private val bookParser: BookParser,
+    private val searchEngine: BookSearchEngine,
+) : BookRepository {
+
+    private data class ChapterCacheKey(
+        val bookId: String,
+        val chapterIndex: Int,
+    )
+
+    private val cacheLock = Any()
+    private val chapterContentCache =
+        object : LinkedHashMap<ChapterCacheKey, String>(CHAPTER_CACHE_CAPACITY, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<ChapterCacheKey, String>?,
+            ): Boolean = size > CHAPTER_CACHE_CAPACITY
+        }
+
+    override fun observeBooks(): Flow<List<Book>> =
+        database.bookDao().observeAll().map { entities -> entities.map { it.toDomain() } }
+
+    override fun observeBook(bookId: String): Flow<Book?> =
+        database.bookDao().observeById(bookId).map { it?.toDomain() }
+
+    override suspend fun getBook(bookId: String): Book? = withContext(Dispatchers.IO) {
+        database.bookDao().getById(bookId)?.toDomain()
+    }
+
+    override fun observeCollections(): Flow<List<BookCollection>> =
+        database.bookCollectionDao().observeAll().map { entities -> entities.map { it.toDomain() } }
+
+    override suspend fun createCollection(name: String): BookCollection = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "书集名称不能为空" }
+        val now = System.currentTimeMillis()
+        val entity = BookCollectionEntity(
+            id = UUID.randomUUID().toString(),
+            name = trimmed,
+            createdAt = now,
+            updatedAt = now,
+        )
+        database.bookCollectionDao().upsert(entity)
+        entity.toDomain()
+    }
+
+    override suspend fun renameCollection(collectionId: String, newName: String) {
+        withContext(Dispatchers.IO) {
+            val trimmed = newName.trim()
+            require(trimmed.isNotEmpty()) { "书集名称不能为空" }
+            database.bookCollectionDao().rename(
+                id = collectionId,
+                name = trimmed,
+                updatedAt = System.currentTimeMillis(),
+            )
+        }
+    }
+
+    override suspend fun deleteCollection(collectionId: String) {
+        withContext(Dispatchers.IO) {
+            database.withTransaction {
+                database.bookDao().clearCollectionForBooks(collectionId)
+                database.bookCollectionDao().deleteById(collectionId)
+            }
+        }
+    }
+
+    override suspend fun moveBookToCollection(bookId: String, collectionId: String?) {
+        withContext(Dispatchers.IO) {
+            database.withTransaction {
+                database.bookDao().updateCollectionId(bookId, collectionId)
+                if (collectionId != null) {
+                    database.bookCollectionDao().updateUpdatedAt(
+                        id = collectionId,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            }
+        }
+    }
+
+    override suspend fun moveBooksToCollection(bookIds: List<String>, collectionId: String?) {
+        val distinctIds = bookIds.distinct()
+        if (distinctIds.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            database.withTransaction {
+                distinctIds.forEach { bookId ->
+                    database.bookDao().updateCollectionId(bookId, collectionId)
+                }
+                if (collectionId != null) {
+                    database.bookCollectionDao().updateUpdatedAt(
+                        id = collectionId,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            }
+        }
+    }
+
+    override suspend fun importBook(
+        inputStream: InputStream,
+        fileName: String,
+        customChapterRegex: String?,
+    ): Book = withContext(Dispatchers.IO) {
+        val bookId = UUID.randomUUID().toString()
+        val bookDir = File(context.filesDir, "books/$bookId")
+        try {
+            if (!bookDir.exists() && !bookDir.mkdirs()) {
+                throw IllegalStateException("Failed to create book directory: ${bookDir.absolutePath}")
+            }
+
+            val safeName = sanitizeFileName(fileName)
+            val sourceFile = File(bookDir, safeName)
+            sourceFile.outputStream().use { output ->
+                inputStream.copyTo(output)
+            }
+
+            val parsed = bookParser.parse(sourceFile, bookDir, customChapterRegex)
+            val now = System.currentTimeMillis()
+            val bookEntity = BookEntity(
+                id = bookId,
+                title = parsed.title,
+                author = parsed.author,
+                format = parsed.format.name,
+                sourceFilePath = sourceFile.absolutePath,
+                contentFilePath = parsed.contentFilePath,
+                coverPath = parsed.coverPath,
+                detectedCharset = parsed.detectedCharset,
+                totalChapters = parsed.chapters.size,
+                totalCharCount = parsed.totalCharCount,
+                currentChapterIndex = 0,
+                currentCharOffset = 0,
+                lastReadTime = 0L,
+                addedTime = now,
+                convertToSimplifiedOverride = null,
+                customChapterRegex = customChapterRegex,
+            )
+            val chapterEntities = parsed.chapters.map { it.toEntity(bookId) }
+
+            database.withTransaction {
+                database.bookDao().upsert(bookEntity)
+                if (chapterEntities.isNotEmpty()) {
+                    database.chapterDao().insertAll(chapterEntities)
+                }
+            }
+
+            bookEntity.toDomain()
+        } catch (t: Throwable) {
+            bookDir.deleteRecursively()
+            throw t
+        }
+    }
+
+    override suspend fun importBook(
+        uri: Uri,
+        customChapterRegex: String?,
+    ): Book = withContext(Dispatchers.IO) {
+        val displayName = resolveDisplayName(uri)
+        val inputStream = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalArgumentException("Unable to open input stream for URI: $uri")
+        inputStream.use { stream ->
+            importBook(stream, displayName, customChapterRegex)
+        }
+    }
+
+    override suspend fun importBook(
+        file: File,
+        customChapterRegex: String?,
+    ): Book = withContext(Dispatchers.IO) {
+        file.inputStream().use { stream ->
+            importBook(stream, file.name, customChapterRegex)
+        }
+    }
+
+    override fun observeChapters(bookId: String): Flow<List<Chapter>> =
+        database.chapterDao().observeByBookId(bookId).map { entities -> entities.map { it.toDomain() } }
+
+    override suspend fun getChapters(bookId: String): List<Chapter> = withContext(Dispatchers.IO) {
+        database.chapterDao().getByBookId(bookId).map { it.toDomain() }
+    }
+
+    override suspend fun getChapterContent(bookId: String, chapterIndex: Int): String =
+        withContext(Dispatchers.IO) {
+            val cacheKey = ChapterCacheKey(bookId, chapterIndex)
+            synchronized(cacheLock) {
+                chapterContentCache[cacheKey]
+            }?.let { return@withContext it }
+
+            val book = database.bookDao().getById(bookId) ?: return@withContext ""
+            val chapter = database.chapterDao().getChapter(bookId, chapterIndex)?.toDomain()
+                ?: return@withContext ""
+
+            val content = BookContentStore(File(book.contentFilePath)).readChapter(chapter)
+            synchronized(cacheLock) {
+                chapterContentCache[cacheKey] = content
+            }
+            content
+        }
+
+    override suspend fun getChapterContent(chapter: Chapter): String = withContext(Dispatchers.IO) {
+        val cacheKey = ChapterCacheKey(chapter.bookId, chapter.index)
+        synchronized(cacheLock) {
+            chapterContentCache[cacheKey]
+        }?.let { return@withContext it }
+
+        val book = database.bookDao().getById(chapter.bookId) ?: return@withContext ""
+        val content = BookContentStore(File(book.contentFilePath)).readChapter(chapter)
+        synchronized(cacheLock) {
+            chapterContentCache[cacheKey] = content
+        }
+        content
+    }
+
+    override suspend fun updateReadingProgress(bookId: String, chapterIndex: Int, charOffset: Int) {
+        withContext(Dispatchers.IO) {
+            database.bookDao().updateReadingProgress(
+                bookId = bookId,
+                chapterIndex = chapterIndex,
+                charOffset = charOffset,
+                lastReadTime = System.currentTimeMillis(),
+            )
+        }
+    }
+
+    override suspend fun toggleBookSimplifiedOverride(bookId: String, override: Boolean?) {
+        withContext(Dispatchers.IO) {
+            database.bookDao().updateSimplifiedOverride(bookId = bookId, override = override)
+        }
+    }
+
+    override suspend fun reparseTxtChapters(bookId: String, customRegex: String?): List<Chapter> =
+        withContext(Dispatchers.IO) {
+            val bookEntity = database.bookDao().getById(bookId)
+                ?: throw IllegalArgumentException("Book not found: $bookId")
+            val effectiveRegex = if (bookEntity.format == BookFormat.TXT.name) customRegex else null
+
+            val sourceFile = File(bookEntity.sourceFilePath)
+            val bookDir = File(bookEntity.contentFilePath).parentFile
+                ?: File(context.filesDir, "books/$bookId")
+
+            val parsed = bookParser.parse(sourceFile, bookDir, effectiveRegex)
+            val chapterEntities = parsed.chapters.map { it.toEntity(bookId) }
+
+            val clampedChapterIndex = if (chapterEntities.isEmpty()) {
+                0
+            } else {
+                bookEntity.currentChapterIndex.coerceIn(0, chapterEntities.lastIndex)
+            }
+            val newChapterCharCount = chapterEntities.getOrNull(clampedChapterIndex)?.charCount ?: 0
+            val clampedCharOffset = if (clampedChapterIndex != bookEntity.currentChapterIndex) {
+                0
+            } else {
+                bookEntity.currentCharOffset.coerceIn(0, newChapterCharCount)
+            }
+
+            database.withTransaction {
+                database.bookDao().updateChapterMetadata(
+                    bookId = bookId,
+                    totalChapters = chapterEntities.size,
+                    totalCharCount = parsed.totalCharCount,
+                    customChapterRegex = customRegex,
+                )
+                if (clampedChapterIndex != bookEntity.currentChapterIndex ||
+                    clampedCharOffset != bookEntity.currentCharOffset
+                ) {
+                    database.bookDao().updateReadingProgress(
+                        bookId = bookId,
+                        chapterIndex = clampedChapterIndex,
+                        charOffset = clampedCharOffset,
+                        lastReadTime = bookEntity.lastReadTime,
+                    )
+                }
+                database.chapterDao().replaceBookChapters(bookId, chapterEntities)
+            }
+
+            evictBookFromCache(bookId)
+            database.chapterDao().getByBookId(bookId).map { it.toDomain() }
+        }
+
+    override suspend fun deleteBook(bookId: String) {
+        withContext(Dispatchers.IO) {
+            val book = database.bookDao().getById(bookId)
+            database.bookDao().deleteById(bookId)
+            evictBookFromCache(bookId)
+
+            if (book != null) {
+                File(book.contentFilePath).parentFile?.deleteRecursively()
+                File(book.sourceFilePath).parentFile?.deleteRecursively()
+            }
+            File(context.filesDir, "books/$bookId").deleteRecursively()
+        }
+    }
+
+    override fun observeBookmarks(bookId: String): Flow<List<Bookmark>> =
+        database.bookmarkDao().observeByBookId(bookId).map { entities -> entities.map { it.toDomain() } }
+
+    override suspend fun getBookmarks(bookId: String): List<Bookmark> = withContext(Dispatchers.IO) {
+        database.bookmarkDao().getByBookId(bookId).map { it.toDomain() }
+    }
+
+    override suspend fun addBookmark(bookmark: Bookmark): Long = withContext(Dispatchers.IO) {
+        database.bookmarkDao().insert(bookmark.toEntity())
+    }
+
+    override suspend fun deleteBookmark(bookmarkId: Long) {
+        withContext(Dispatchers.IO) {
+            database.bookmarkDao().deleteById(bookmarkId)
+        }
+    }
+
+    override fun observeSearchHistory(bookId: String, limit: Int): Flow<List<SearchHistory>> =
+        database.searchHistoryDao().observeByBookId(bookId, limit).map { entities ->
+            entities.map { it.toDomain() }
+        }
+
+    override suspend fun saveSearchHistory(bookId: String, keyword: String) {
+        withContext(Dispatchers.IO) {
+            val trimmed = keyword.trim()
+            if (trimmed.isEmpty()) return@withContext
+
+            database.withTransaction {
+                database.searchHistoryDao().recordSearch(bookId = bookId, keyword = trimmed)
+                val entries = database.searchHistoryDao().getByBookId(
+                    bookId = bookId,
+                    limit = MAX_SEARCH_HISTORY_PER_BOOK + 50,
+                )
+                if (entries.size > MAX_SEARCH_HISTORY_PER_BOOK) {
+                    entries.drop(MAX_SEARCH_HISTORY_PER_BOOK).forEach { old ->
+                        database.searchHistoryDao().deleteById(old.id)
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun deleteSearchHistoryItem(id: Long) {
+        withContext(Dispatchers.IO) {
+            database.searchHistoryDao().deleteById(id)
+        }
+    }
+
+    override suspend fun clearSearchHistory(bookId: String) {
+        withContext(Dispatchers.IO) {
+            database.searchHistoryDao().clearByBookId(bookId)
+        }
+    }
+
+    override fun searchInBook(query: SearchQuery): Flow<SearchState> = flow {
+        val book = withContext(Dispatchers.IO) {
+            database.bookDao().getById(query.bookId)
+        }
+        if (book == null) {
+            emit(SearchState(isSearching = false, totalChapters = 0))
+            return@flow
+        }
+
+        val chapters = withContext(Dispatchers.IO) {
+            database.chapterDao().getByBookId(query.bookId).map { it.toDomain() }
+        }
+        emitAll(searchEngine.search(File(book.contentFilePath), chapters, query))
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val columnIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (columnIndex >= 0) {
+                    val name = cursor.getString(columnIndex)
+                    if (!name.isNullOrBlank()) {
+                        return name
+                    }
+                }
+            }
+        }
+        return uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "imported_book.txt"
+    }
+
+    private fun sanitizeFileName(fileName: String): String {
+        val baseName = fileName.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = baseName
+            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
+            .trimStart('.', ' ')
+            .trimEnd()
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+            "imported_book.txt"
+        } else {
+            cleaned
+        }
+    }
+
+    private fun evictBookFromCache(bookId: String) {
+        synchronized(cacheLock) {
+            val iterator = chapterContentCache.keys.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().bookId == bookId) {
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
+    private companion object {
+        const val CHAPTER_CACHE_CAPACITY = 16
+        const val MAX_SEARCH_HISTORY_PER_BOOK = 50
+    }
+}

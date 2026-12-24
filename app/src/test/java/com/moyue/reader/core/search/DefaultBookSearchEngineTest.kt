@@ -1,0 +1,452 @@
+package com.moyue.reader.core.search
+
+import com.moyue.reader.core.chinese.ChineseConverter
+import com.moyue.reader.core.storage.BookContentStore
+import com.moyue.reader.data.local.toDomain
+import com.moyue.reader.domain.model.Chapter
+import com.moyue.reader.domain.model.SearchQuery
+import com.moyue.reader.domain.model.SearchSortMode
+import com.moyue.reader.domain.model.SearchState
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class DefaultBookSearchEngineTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private class StubChineseConverter(
+        private val extraSimplifiedMap: Map<String, String> = emptyMap(),
+    ) : ChineseConverter {
+
+        private val tradToSimp = mapOf(
+            '劍' to '剑',
+            '軟' to '软',
+            '體' to '体',
+            '無' to '无',
+            '雙' to '双',
+            '師' to '师',
+            '傳' to '传',
+            '說' to '说',
+            '門' to '门',
+            '風' to '风',
+            '雲' to '云',
+            '書' to '书',
+            '簡' to '简',
+            '聞' to '闻',
+            '第' to '第',
+            '章' to '章',
+        )
+
+        private val simpToTrad = tradToSimp.entries.associate { (k, v) -> v to k }
+
+        override fun toSimplified(text: String): String {
+            var result = text.replace("軟體", "软件")
+            for ((k, v) in extraSimplifiedMap) {
+                result = result.replace(k, v)
+            }
+            return buildString(result.length) {
+                for (ch in result) {
+                    append(tradToSimp[ch] ?: ch)
+                }
+            }
+        }
+
+        override fun toTraditional(text: String): String {
+            return buildString(text.length) {
+                for (ch in text) {
+                    append(simpToTrad[ch] ?: ch)
+                }
+            }
+        }
+    }
+
+    private val converter = StubChineseConverter()
+    private val engine = DefaultBookSearchEngine(converter)
+
+    private fun writeBook(
+        chapterPairs: List<Pair<String, String>>,
+        bookId: String = "book-1",
+    ): Pair<File, List<Chapter>> {
+        val contentFile = tempFolder.newFile("content-${System.nanoTime()}.utf8")
+        val store = BookContentStore(contentFile)
+        val metas = store.openWriter().use { writer ->
+            chapterPairs.mapIndexed { index, (title, content) ->
+                writer.writeChapter(index = index, title = title, content = content)
+            }
+        }
+        return contentFile to metas.map { it.toDomain(bookId) }
+    }
+
+    private fun buildSixChapterBook(): Pair<File, List<Chapter>> {
+        // Every chapter has known occurrences of "江湖".
+        // Chapter 3 has three occurrences at offsets: 5, 25, 45.
+        return writeBook(
+            listOf(
+                "第0章 启程" to "少年初入江湖，心中满怀豪情。随后再次听闻江湖传闻。",
+                "第1章 拜师" to "拜入师门后，他听说江湖险恶，需勤练武艺。",
+                "第2章 试剑" to "比武大会上，江湖群雄齐聚，各显神通。江湖夜雨十年灯。",
+                "第3章 风起" to "01234江湖789012345678901234江湖789012345678901234江湖尾声",
+                "第4章 决战" to "决战之日，江湖震动。",
+                "第5章 归隐" to "从此退出江湖，隐居山林。再不过问江湖事。",
+            ),
+        )
+    }
+
+    @Test
+    fun firstOccurrence_ordersStrictlyAscendingWithAccurateDeltasAndCounts() = runTest {
+        val (contentFile, chapters) = buildSixChapterBook()
+        val query = SearchQuery(
+            bookId = "book-1",
+            keyword = "江湖",
+            sortMode = SearchSortMode.FIRST_OCCURRENCE,
+            currentChapterIndex = 3,
+            currentCharOffset = 25,
+            includeAfterCurrent = true,
+        )
+
+        val emissions: List<SearchState> = engine.search(contentFile, chapters, query).toList()
+        val finalState = emissions.last()
+
+        assertFalse(finalState.isSearching)
+        assertFalse(finalState.truncated)
+        assertEquals(6, finalState.totalChapters)
+        assertEquals(6, finalState.scannedChapters)
+
+        // Expected occurrences:
+        // ch0: 2, ch1: 1, ch2: 2, ch3: 3 (offsets 5, 25, 45), ch4: 1, ch5: 2 -> total 11
+        assertEquals(11, finalState.matches.size)
+        // Before or at (3, 25): ch0(2) + ch1(1) + ch2(2) + ch3(5, 25 -> 2) = 7
+        assertEquals(7, finalState.beforeCurrentCount)
+        // After (3, 25): ch3(45 -> 1) + ch4(1) + ch5(2) = 4
+        assertEquals(4, finalState.afterCurrentCount)
+
+        // Verify strictly ascending globalCharOffset and (chapterIndex, charOffsetInChapter)
+        val matches = finalState.matches
+        for (i in 1 until matches.size) {
+            assertTrue(matches[i].globalCharOffset > matches[i - 1].globalCharOffset)
+        }
+        assertEquals(listOf(0, 0, 1, 2, 2, 3, 3, 3, 4, 5, 5), matches.map { it.chapterIndex })
+        assertEquals(listOf(-3, -3, -2, -1, -1, 0, 0, 0, 1, 2, 2), matches.map { it.chapterDeltaFromCurrent })
+        assertEquals(
+            listOf(true, true, true, true, true, true, true, false, false, false, false),
+            matches.map { it.isBeforeOrAtCurrent },
+        )
+        assertEquals(listOf(5, 25, 45), matches.filter { it.chapterIndex == 3 }.map { it.charOffsetInChapter })
+    }
+
+    @Test
+    fun firstOccurrence_excludeAfterCurrent_filtersOutUpcomingMatches() = runTest {
+        val (contentFile, chapters) = buildSixChapterBook()
+        val query = SearchQuery(
+            bookId = "book-1",
+            keyword = "江湖",
+            sortMode = SearchSortMode.FIRST_OCCURRENCE,
+            currentChapterIndex = 3,
+            currentCharOffset = 25,
+            includeAfterCurrent = false,
+        )
+
+        val finalState = engine.search(contentFile, chapters, query).toList().last()
+
+        assertFalse(finalState.isSearching)
+        assertEquals(7, finalState.matches.size)
+        assertEquals(7, finalState.beforeCurrentCount)
+        assertEquals(0, finalState.afterCurrentCount)
+        assertTrue(finalState.matches.all { it.isBeforeOrAtCurrent })
+        assertEquals(listOf(0, 0, 1, 2, 2, 3, 3), finalState.matches.map { it.chapterIndex })
+        assertEquals(listOf(5, 25), finalState.matches.filter { it.chapterIndex == 3 }.map { it.charOffsetInChapter })
+    }
+
+    @Test
+    fun mostRecent_midBook_prioritizesNearestBeforeCurrentThenUpcomingAscending() = runTest {
+        val (contentFile, chapters) = buildSixChapterBook()
+        val query = SearchQuery(
+            bookId = "book-1",
+            keyword = "江湖",
+            sortMode = SearchSortMode.MOST_RECENT,
+            currentChapterIndex = 3,
+            currentCharOffset = 25,
+            includeAfterCurrent = true,
+        )
+
+        val finalState = engine.search(contentFile, chapters, query).toList().last()
+
+        assertFalse(finalState.isSearching)
+        assertFalse(finalState.truncated)
+        assertEquals(11, finalState.matches.size)
+        assertEquals(7, finalState.beforeCurrentCount)
+        assertEquals(4, finalState.afterCurrentCount)
+
+        // Exact order:
+        // Phase 1: ch3 (25, 5), ch2 (descending), ch1 (descending), ch0 (descending)
+        // Phase 2: ch3 (45), ch4 (ascending), ch5 (ascending)
+        assertEquals(listOf(3, 3, 2, 2, 1, 0, 0, 3, 4, 5, 5), finalState.matches.map { it.chapterIndex })
+
+        // First match is literally the most recent occurrence at/before offset 25 in Chapter 3!
+        assertEquals(3, finalState.matches[0].chapterIndex)
+        assertEquals(25, finalState.matches[0].charOffsetInChapter)
+        assertEquals(3, finalState.matches[1].chapterIndex)
+        assertEquals(5, finalState.matches[1].charOffsetInChapter)
+
+        // Chapter 2 occurrences must be descending
+        val ch2Offsets = finalState.matches.filter { it.chapterIndex == 2 }.map { it.charOffsetInChapter }
+        assertTrue(ch2Offsets[0] > ch2Offsets[1])
+
+        // Chapter 0 occurrences must be descending
+        val ch0Offsets = finalState.matches.filter { it.chapterIndex == 0 }.map { it.charOffsetInChapter }
+        assertTrue(ch0Offsets[0] > ch0Offsets[1])
+
+        // Upcoming chapter 3 occurrence (45) comes before ch4, then ch5 ascending
+        assertEquals(3, finalState.matches[7].chapterIndex)
+        assertEquals(45, finalState.matches[7].charOffsetInChapter)
+        val ch5Offsets = finalState.matches.filter { it.chapterIndex == 5 }.map { it.charOffsetInChapter }
+        assertTrue(ch5Offsets[0] < ch5Offsets[1])
+    }
+
+    @Test
+    fun mostRecent_excludeAfterCurrent_returnsZeroSpoilers() = runTest {
+        val (contentFile, chapters) = buildSixChapterBook()
+        val query = SearchQuery(
+            bookId = "book-1",
+            keyword = "江湖",
+            sortMode = SearchSortMode.MOST_RECENT,
+            currentChapterIndex = 3,
+            currentCharOffset = 25,
+            includeAfterCurrent = false,
+        )
+
+        val finalState = engine.search(contentFile, chapters, query).toList().last()
+
+        assertFalse(finalState.isSearching)
+        assertEquals(7, finalState.matches.size)
+        assertEquals(7, finalState.beforeCurrentCount)
+        assertEquals(0, finalState.afterCurrentCount)
+        assertTrue(finalState.matches.all { it.isBeforeOrAtCurrent })
+        assertEquals(listOf(3, 3, 2, 2, 1, 0, 0), finalState.matches.map { it.chapterIndex })
+        assertEquals(listOf(25, 5), finalState.matches.take(2).map { it.charOffsetInChapter })
+    }
+
+    @Test
+    fun mostRecent_atBookStartZeroZero_scansBackwardFromLastChapter() = runTest {
+        val (contentFile, chapters) = buildSixChapterBook()
+        val query = SearchQuery(
+            bookId = "book-1",
+            keyword = "江湖",
+            sortMode = SearchSortMode.MOST_RECENT,
+            currentChapterIndex = 0,
+            currentCharOffset = 0,
+            includeAfterCurrent = true,
+        )
+
+        val finalState = engine.search(contentFile, chapters, query).toList().last()
+
+        assertFalse(finalState.isSearching)
+        assertEquals(11, finalState.matches.size)
+        assertEquals(0, finalState.beforeCurrentCount)
+        assertEquals(11, finalState.afterCurrentCount)
+        assertEquals(listOf(5, 5, 4, 3, 3, 3, 2, 2, 1, 0, 0), finalState.matches.map { it.chapterIndex })
+
+        // Within chapter 3, offsets must be descending: 45, 25, 5
+        assertEquals(
+            listOf(45, 25, 5),
+            finalState.matches.filter { it.chapterIndex == 3 }.map { it.charOffsetInChapter },
+        )
+    }
+
+    @Test
+    fun crossScriptSearch_matchesTraditionalFromSimplifiedAndRespectsConvertOutputFlag() = runTest {
+        val (contentFile, chapters) = writeBook(
+            listOf(
+                "第1章 無雙劍傳說" to "江湖傳聞，師父手中有一柄無雙劍，威震武林。",
+            ),
+        )
+
+        // 1. convertOutputToSimplified = false -> Traditional snippet & title
+        val tradQuery = SearchQuery(
+            bookId = "book-1",
+            keyword = "无双剑",
+            sortMode = SearchSortMode.FIRST_OCCURRENCE,
+            currentChapterIndex = 0,
+            currentCharOffset = 0,
+            convertOutputToSimplified = false,
+            crossScriptMatch = true,
+        )
+        val tradState = engine.search(contentFile, chapters, tradQuery).toList().last()
+        assertEquals(1, tradState.matches.size)
+        val tradMatch = tradState.matches.single()
+        assertEquals("第1章 無雙劍傳說", tradMatch.chapterTitle)
+        assertEquals(
+            "無雙劍",
+            tradMatch.snippet.substring(tradMatch.matchStartInSnippet, tradMatch.matchEndInSnippet),
+        )
+        assertTrue(tradMatch.snippet.contains("江湖傳聞"))
+
+        // 2. convertOutputToSimplified = true -> Simplified snippet & title
+        val simpQuery = tradQuery.copy(convertOutputToSimplified = true)
+        val simpState = engine.search(contentFile, chapters, simpQuery).toList().last()
+        assertEquals(1, simpState.matches.size)
+        val simpMatch = simpState.matches.single()
+        assertEquals("第1章 无双剑传说", simpMatch.chapterTitle)
+        assertEquals(
+            "无双剑",
+            simpMatch.snippet.substring(simpMatch.matchStartInSnippet, simpMatch.matchEndInSnippet),
+        )
+        assertTrue(simpMatch.snippet.contains("江湖传闻"))
+
+        // 3. crossScriptMatch = false -> Simplified keyword does NOT match Traditional raw text
+        val strictQuery = tradQuery.copy(crossScriptMatch = false)
+        val strictState = engine.search(contentFile, chapters, strictQuery).toList().last()
+        assertTrue(strictState.matches.isEmpty())
+    }
+
+    @Test
+    fun edgeCases_blankKeywordNoMatchMultipleOnLineMaxResultsAndSnippetBoundaries() = runTest {
+        val longPrefix = "甲".repeat(40)
+        val longSuffix = "乙".repeat(60)
+        val (contentFile, chapters) = writeBook(
+            listOf(
+                "第0章 边界" to "劍出鞘，劍氣如虹，劍劍相連。\n\n\t   ${longPrefix}軟體${longSuffix}劍",
+                "第1章 多匹配" to "劍 劍 劍 劍 劍",
+            ),
+        )
+
+        // 1. Blank keyword
+        val blankEmissions = engine.search(
+            contentFile,
+            chapters,
+            SearchQuery(
+                bookId = "book-1",
+                keyword = "   \t\n ",
+                sortMode = SearchSortMode.FIRST_OCCURRENCE,
+                currentChapterIndex = 0,
+                currentCharOffset = 0,
+            ),
+        ).toList()
+        assertEquals(1, blankEmissions.size)
+        assertFalse(blankEmissions.single().isSearching)
+        assertTrue(blankEmissions.single().matches.isEmpty())
+        assertEquals(2, blankEmissions.single().totalChapters)
+
+        // 2. No matches
+        val noMatchState = engine.search(
+            contentFile,
+            chapters,
+            SearchQuery(
+                bookId = "book-1",
+                keyword = "不存在的词",
+                sortMode = SearchSortMode.FIRST_OCCURRENCE,
+                currentChapterIndex = 0,
+                currentCharOffset = 0,
+            ),
+        ).toList().last()
+        assertFalse(noMatchState.isSearching)
+        assertTrue(noMatchState.matches.isEmpty())
+        assertEquals(2, noMatchState.scannedChapters)
+
+        // 3. Multiple matches on the same line + start/end boundary snippets
+        val swordState = engine.search(
+            contentFile,
+            chapters,
+            SearchQuery(
+                bookId = "book-1",
+                keyword = "剑",
+                sortMode = SearchSortMode.FIRST_OCCURRENCE,
+                currentChapterIndex = 0,
+                currentCharOffset = 0,
+            ),
+        ).toList().last()
+        // ch0 has 5 occurrences ("劍出鞘", "劍氣", "劍", "劍", trailing "劍"), ch1 has 5 -> 10 total
+        assertEquals(10, swordState.matches.size)
+        val firstMatch = swordState.matches.first()
+        assertEquals(0, firstMatch.charOffsetInChapter)
+        assertFalse(firstMatch.snippet.startsWith("…"))
+        assertEquals(0, firstMatch.matchStartInSnippet)
+        assertEquals("劍", firstMatch.snippet.substring(firstMatch.matchStartInSnippet, firstMatch.matchEndInSnippet))
+        // Verify whitespace collapse in snippet
+        assertFalse(firstMatch.snippet.contains('\n'))
+        assertFalse(firstMatch.snippet.contains('\t'))
+        assertFalse(firstMatch.snippet.contains("  "))
+
+        val fifthMatch = swordState.matches[4]
+        assertTrue(fifthMatch.snippet.startsWith("…"))
+        assertFalse(fifthMatch.snippet.endsWith("…"))
+        assertEquals(fifthMatch.snippet.length, fifthMatch.matchEndInSnippet)
+        assertEquals("劍", fifthMatch.snippet.substring(fifthMatch.matchStartInSnippet, fifthMatch.matchEndInSnippet))
+
+        // 4. Snippet with both leading & trailing ellipsis and collapsed spaces
+        val softwareState = engine.search(
+            contentFile,
+            chapters,
+            SearchQuery(
+                bookId = "book-1",
+                keyword = "软件",
+                sortMode = SearchSortMode.FIRST_OCCURRENCE,
+                currentChapterIndex = 0,
+                currentCharOffset = 0,
+            ),
+        ).toList().last()
+        val softwareMatch = softwareState.matches.single()
+        assertTrue(softwareMatch.snippet.startsWith("…"))
+        assertTrue(softwareMatch.snippet.endsWith("…"))
+        assertEquals(
+            "軟體",
+            softwareMatch.snippet.substring(softwareMatch.matchStartInSnippet, softwareMatch.matchEndInSnippet),
+        )
+
+        // 5. maxResults truncation
+        val truncatedState = engine.search(
+            contentFile,
+            chapters,
+            SearchQuery(
+                bookId = "book-1",
+                keyword = "剑",
+                sortMode = SearchSortMode.FIRST_OCCURRENCE,
+                currentChapterIndex = 0,
+                currentCharOffset = 0,
+                maxResults = 3,
+            ),
+        ).toList().last()
+        assertTrue(truncatedState.truncated)
+        assertEquals(3, truncatedState.matches.size)
+        assertEquals(1, truncatedState.scannedChapters)
+    }
+
+    @Test
+    fun lengthChangingConversion_clampsSafelyWithoutIndexOutOfBounds() = runTest {
+        // Simulates a rare OpenCC variant where 1 character maps to 2 characters.
+        val variantConverter = StubChineseConverter(extraSimplifiedMap = mapOf("臺" to "台台"))
+        val variantEngine = DefaultBookSearchEngine(variantConverter)
+        val (contentFile, chapters) = writeBook(
+            listOf(
+                "第0章 异体" to "臺北風雲，江湖劍影。",
+            ),
+        )
+
+        val state = variantEngine.search(
+            contentFile,
+            chapters,
+            SearchQuery(
+                bookId = "book-1",
+                keyword = "剑",
+                sortMode = SearchSortMode.FIRST_OCCURRENCE,
+                currentChapterIndex = 0,
+                currentCharOffset = 0,
+                convertOutputToSimplified = false,
+                crossScriptMatch = true,
+            ),
+        ).toList().last()
+
+        assertEquals(1, state.matches.size)
+        val match = state.matches.single()
+        assertTrue(match.matchStartInSnippet in 0..match.matchEndInSnippet)
+        assertTrue(match.matchEndInSnippet <= match.snippet.length)
+    }
+}

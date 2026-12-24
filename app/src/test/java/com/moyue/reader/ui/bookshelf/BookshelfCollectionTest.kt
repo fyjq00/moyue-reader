@@ -1,0 +1,240 @@
+package com.moyue.reader.ui.bookshelf
+
+import android.content.SharedPreferences
+import com.moyue.reader.core.chinese.OpenCcChineseConverter
+import com.moyue.reader.data.local.ReaderPreferencesStore
+import com.moyue.reader.data.local.toDomain
+import com.moyue.reader.data.local.toEntity
+import com.moyue.reader.domain.model.Book
+import com.moyue.reader.domain.model.BookCollection
+import com.moyue.reader.domain.model.BookFormat
+import com.moyue.reader.domain.model.BookshelfLayoutMode
+import com.moyue.reader.domain.model.ReaderSettings
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BookshelfCollectionTest {
+
+    private val converter = OpenCcChineseConverter.instance
+
+    private fun sampleBook(
+        id: String,
+        title: String,
+        author: String = "佚名",
+        addedTime: Long = 1_000L,
+        lastReadTime: Long = 0L,
+        collectionId: String? = null,
+    ): Book = Book(
+        id = id,
+        title = title,
+        author = author,
+        format = BookFormat.TXT,
+        sourceFilePath = "/tmp/$id.txt",
+        contentFilePath = "/tmp/$id.content",
+        addedTime = addedTime,
+        lastReadTime = lastReadTime,
+        collectionId = collectionId,
+    )
+
+    @Test
+    fun `entity mappers preserve collectionId and BookCollection fields`() {
+        val collection = BookCollection(
+            id = "col-1",
+            name = "武俠經典",
+            createdAt = 100L,
+            updatedAt = 200L,
+        )
+        val roundTrippedCollection = collection.toEntity().toDomain()
+        assertEquals(collection, roundTrippedCollection)
+
+        val bookWithCollection = sampleBook(
+            id = "book-1",
+            title = "劍影江湖",
+            collectionId = "col-1",
+        )
+        val roundTrippedBook = bookWithCollection.toEntity().toDomain()
+        assertEquals("col-1", roundTrippedBook.collectionId)
+
+        val ungroupedBook = sampleBook(id = "book-2", title = "墨閱指南")
+        assertNull(ungroupedBook.toEntity().toDomain().collectionId)
+    }
+
+    @Test
+    fun `preferences store defaults to GRID layout mode and persists switches`() {
+        val prefs = InMemorySharedPreferences()
+        val store1 = ReaderPreferencesStore(prefs)
+        assertEquals(BookshelfLayoutMode.GRID, store1.currentSettings.bookshelfLayoutMode)
+
+        store1.setBookshelfLayoutMode(BookshelfLayoutMode.LIST)
+        assertEquals(BookshelfLayoutMode.LIST, store1.currentSettings.bookshelfLayoutMode)
+
+        val store2 = ReaderPreferencesStore(prefs)
+        assertEquals(BookshelfLayoutMode.LIST, store2.currentSettings.bookshelfLayoutMode)
+    }
+
+    @Test
+    fun `buildBookshelfUiState separates collections and ungrouped books and sorts by activity`() {
+        val col1 = BookCollection(id = "col-1", name = "武俠合集", createdAt = 100L, updatedAt = 300L)
+        val col2 = BookCollection(id = "col-2", name = "科幻書架", createdAt = 200L, updatedAt = 900L)
+
+        val b1 = sampleBook(id = "b1", title = "天龍八部", addedTime = 150L, lastReadTime = 500L, collectionId = "col-1")
+        val b2 = sampleBook(id = "b2", title = "笑傲江湖", addedTime = 160L, lastReadTime = 0L, collectionId = "col-1")
+        val b3 = sampleBook(id = "b3", title = "三體", addedTime = 170L, lastReadTime = 0L, collectionId = "col-2")
+        val b4 = sampleBook(id = "b4", title = "散落筆記", addedTime = 400L, lastReadTime = 700L, collectionId = null)
+
+        val state = BookshelfViewModel.buildBookshelfUiState(
+            allBooks = listOf(b1, b2, b3, b4),
+            collections = listOf(col1, col2),
+            settings = ReaderSettings(convertToSimplified = true, bookshelfLayoutMode = BookshelfLayoutMode.GRID),
+            sortMode = BookshelfSortMode.RECENTLY_READ,
+            query = "",
+            isSearchActive = false,
+            activeCollectionId = null,
+            isImporting = false,
+            importingMessage = "",
+            chineseConverter = converter,
+        )
+
+        assertEquals(4, state.totalBookCount)
+        assertEquals(1, state.ungroupedBooks.size)
+        assertEquals("b4", state.ungroupedBooks.single().book.id)
+
+        // col-2 (latestActivity=900) > b4 (lastRead=700) > col-1 (latestActivity=max(300, 500)=500)
+        assertEquals(3, state.shelfEntries.size)
+        assertEquals("collection_col-2", state.shelfEntries[0].key)
+        assertEquals("book_b4", state.shelfEntries[1].key)
+        assertEquals("collection_col-1", state.shelfEntries[2].key)
+
+        val folder1 = state.shelfEntries[2] as BookshelfEntry.CollectionFolder
+        assertEquals("武侠合集", folder1.displayName)
+        assertEquals(listOf("b1", "b2"), folder1.books.map { it.book.id })
+        assertEquals(500L, folder1.latestActivityTime)
+    }
+
+    @Test
+    fun `search finds books inside collections and inside active collection exposes ungrouped books`() {
+        val col = BookCollection(id = "col-1", name = "武俠經典", createdAt = 100L, updatedAt = 200L)
+        val inCol = sampleBook(id = "b1", title = "劍影江湖", author = "墨客", collectionId = "col-1")
+        val ungrouped = sampleBook(id = "b2", title = "墨閱指南", author = "墨閱團隊", collectionId = null)
+
+        val searchingState = BookshelfViewModel.buildBookshelfUiState(
+            allBooks = listOf(inCol, ungrouped),
+            collections = listOf(col),
+            settings = ReaderSettings(),
+            sortMode = BookshelfSortMode.RECENTLY_READ,
+            query = "剑影",
+            isSearchActive = true,
+            activeCollectionId = "col-1",
+            isImporting = false,
+            importingMessage = "",
+            chineseConverter = converter,
+        )
+
+        assertEquals(1, searchingState.searchResults.size)
+        assertEquals("b1", searchingState.searchResults.single().book.id)
+        assertEquals("col-1", searchingState.activeCollection?.id)
+        assertEquals(listOf("b1"), searchingState.activeCollectionBooks.map { it.book.id })
+        assertEquals(listOf("b2"), searchingState.ungroupedBooks.map { it.book.id })
+    }
+
+    @Test
+    fun `books referencing missing collection fallback gracefully to main shelf`() {
+        val orphaned = sampleBook(id = "b1", title = "孤本", collectionId = "deleted-col")
+
+        val state = BookshelfViewModel.buildBookshelfUiState(
+            allBooks = listOf(orphaned),
+            collections = emptyList(),
+            settings = ReaderSettings(),
+            sortMode = BookshelfSortMode.RECENTLY_READ,
+            query = "",
+            isSearchActive = false,
+            activeCollectionId = "deleted-col",
+            isImporting = false,
+            importingMessage = "",
+            chineseConverter = converter,
+        )
+
+        assertNull(state.activeCollection)
+        assertTrue(state.activeCollectionBooks.isEmpty())
+        assertEquals(1, state.ungroupedBooks.size)
+        assertEquals(1, state.shelfEntries.size)
+        assertEquals("book_b1", state.shelfEntries.single().key)
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = HashMap(data)
+        override fun getString(key: String?, defValue: String?): String? =
+            (data[key] as? String) ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String?, defValue: Int): Int = (data[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (data[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (data[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            (data[key] as? Boolean) ?: defValue
+
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = LinkedHashMap<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?) = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply {
+                if (key != null) pending[key] = values?.toSet()
+            }
+
+            override fun putInt(key: String?, value: Int) = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putLong(key: String?, value: Long) = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putFloat(key: String?, value: Float) = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putBoolean(key: String?, value: Boolean) = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun remove(key: String?) = apply {
+                if (key != null) pending[key] = null
+            }
+
+            override fun clear() = apply { clearAll = true }
+
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+
+            override fun apply() {
+                if (clearAll) data.clear()
+                pending.forEach { (k, v) ->
+                    if (v == null) data.remove(k) else data[k] = v
+                }
+            }
+        }
+
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) = Unit
+
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) = Unit
+    }
+}

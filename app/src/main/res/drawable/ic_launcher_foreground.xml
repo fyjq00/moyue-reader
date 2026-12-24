@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep ink outer book binding -->
+    <path
+        android:fillColor="#1F1D1A"
+        android:pathData="M26,35 C26,33.3 27.3,32 29,32 L51.5,32 C52.8,32 54,32.9 54,34.2 C54,32.9 55.2,32 56.5,32 L79,32 C80.7,32 82,33.3 82,35 L82,73 C82,74.7 80.7,76 79,76 L56.5,76 C55.2,76 54,75.1 54,73.8 C54,75.1 52.8,76 51.5,76 L29,76 C27.3,76 26,74.7 26,73 Z" />
+
+    <!-- Left rice-paper page -->
+    <path
+        android:fillColor="#FFFDF8"
+        android:pathData="M29,35 C37.5,34.2 46,35.2 53,37.8 L53,71.8 C46,69.5 37.5,68.8 29,69.8 Z" />
+
+    <!-- Right rice-paper page -->
+    <path
+        android:fillColor="#F5EFE2"
+        android:pathData="M79,35 C70.5,34.2 62,35.2 55,37.8 L55,71.8 C62,69.5 70.5,68.8 79,69.8 Z" />
+
+    <!-- Center spine shadow -->
+    <path
+        android:fillColor="#D9CEB8"
+        android:pathData="M53,37.8 L55,37.8 L55,71.8 L53,71.8 Z" />
+
+    <!-- Left page ink lines -->
+    <path
+        android:fillColor="#5C544B"
+        android:pathData="M33,42.5 L48.5,43.5 L48.5,45.3 L33,44.3 Z" />
+    <path
+        android:fillColor="#7A7065"
+        android:pathData="M33,48.5 L48.5,49.5 L48.5,51.1 L33,50.1 Z" />
+    <path
+        android:fillColor="#7A7065"
+        android:pathData="M33,54.5 L48.5,55.5 L48.5,57.1 L33,56.1 Z" />
+    <path
+        android:fillColor="#7A7065"
+        android:pathData="M33,60.5 L44,61.2 L44,62.8 L33,62.1 Z" />
+
+    <!-- Right page ink lines -->
+    <path
+        android:fillColor="#5C544B"
+        android:pathData="M59.5,43.5 L75,42.5 L75,44.3 L59.5,45.3 Z" />
+    <path
+        android:fillColor="#7A7065"
+        android:pathData="M59.5,49.5 L75,48.5 L75,50.1 L59.5,51.1 Z" />
+
+    <!-- Cinnabar bookmark ribbon -->
+    <path
+        android:fillColor="#9E342A"
+        android:pathData="M68,34.4 L72.5,34.4 L72.5,49 L70.25,46.6 L68,49 Z" />
+
+    <!-- Cinnabar chop seal stamp on bottom-right page -->
+    <path
+        android:fillColor="#9E342A"
+        android:pathData="M63.5,56.5 L74.5,56.5 C75.1,56.5 75.5,56.9 75.5,57.5 L75.5,66.5 C75.5,67.1 75.1,67.5 74.5,67.5 L63.5,67.5 C62.9,67.5 62.5,67.1 62.5,66.5 L62.5,57.5 C62.5,56.9 62.9,56.5 63.5,56.5 Z" />
+
+    <!-- Inner white seal strokes ("墨" minimalist glyph motif) -->
+    <path
+        android:fillColor="#FFFDF8"
+        android:pathData="M65.2,59 L72.8,59 L72.8,60.4 L65.2,60.4 Z" />
+    <path
+        android:fillColor="#FFFDF8"
+        android:pathData="M68.3,59 L69.7,59 L69.7,65 L68.3,65 Z" />
+    <path
+        android:fillColor="#FFFDF8"
+        android:pathData="M65.6,62 L72.4,62 L72.4,63.2 L65.6,63.2 Z" />
+    <path
+        android:fillColor="#FFFDF8"
+        android:pathData="M64.8,64.2 L73.2,64.2 L73.2,65.4 L64.8,65.4 Z" />
+
+</vector>
