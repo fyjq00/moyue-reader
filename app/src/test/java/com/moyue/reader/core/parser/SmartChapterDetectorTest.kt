@@ -249,4 +249,33 @@ class SmartChapterDetectorTest {
         assertEquals("第一章 少年出山", chapters[5].title)
         assertEquals("第一卷 初入江湖", chapters[5].volumeTitle)
     }
+
+    @Test
+    fun detect_classicCoupletChapterTitlesRecognizedWhileAuthorPsStillRejected() {
+        val text = """
+            第一回：宴桃園豪傑三結義，斬黃巾英雄首立功
+            話說天下大勢，分久必合，合久必分。
+            第九章送到，马上第十更！www.gebiqu.com
+            第二章送到，希望明天闺女麻醉科会诊顺利！
+
+            第二回 张翼德怒鞭督邮，何国舅谋诛宦竖
+            且說董卓字仲穎，隴西臨洮人也。
+
+            第一百二十回：薦杜預老將獻新謀，降孫皓三分歸一統
+            紛紛世事無窮盡，天數茫茫不可逃。
+        """.trimIndent()
+
+        val chapters = SmartChapterDetector.detect(text)
+        assertEquals(
+            listOf(
+                "第一回：宴桃園豪傑三結義，斬黃巾英雄首立功",
+                "第二回 张翼德怒鞭督邮，何国舅谋诛宦竖",
+                "第一百二十回：薦杜預老將獻新謀，降孫皓三分歸一統",
+            ),
+            chapters.map { it.title },
+        )
+        assertTrue(chapters[0].content.contains("第九章送到，马上第十更！www.gebiqu.com"))
+        assertTrue(chapters[0].content.contains("第二章送到，希望明天闺女麻醉科会诊顺利！"))
+    }
 }
+

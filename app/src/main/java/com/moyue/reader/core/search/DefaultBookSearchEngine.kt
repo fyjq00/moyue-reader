@@ -1,6 +1,7 @@
 package com.moyue.reader.core.search
 
 import com.moyue.reader.core.chinese.ChineseConverter
+import com.moyue.reader.core.chinese.OpenCcChineseConverter
 import com.moyue.reader.core.storage.BookContentStore
 import com.moyue.reader.domain.model.Chapter
 import com.moyue.reader.domain.model.SearchMatch
@@ -8,12 +9,15 @@ import com.moyue.reader.domain.model.SearchQuery
 import com.moyue.reader.domain.model.SearchSortMode
 import com.moyue.reader.domain.model.SearchState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 class DefaultBookSearchEngine(
     private val chineseConverter: ChineseConverter,
@@ -33,6 +37,9 @@ class DefaultBookSearchEngine(
             return@flow
         }
 
+        val keywordHasCjk = OpenCcChineseConverter.containsCjk(trimmedKeyword)
+        val needSimplified = query.convertOutputToSimplified || (query.crossScriptMatch && keywordHasCjk)
+
         val needle = if (query.crossScriptMatch) {
             chineseConverter.toSimplified(trimmedKeyword).lowercase()
         } else {
@@ -44,7 +51,20 @@ class DefaultBookSearchEngine(
             return@flow
         }
 
+        // Ensure lazy OpenCC dictionaries finish initializing once on a single thread before parallel workers fan out.
+        if (needSimplified && (!query.crossScriptMatch || !keywordHasCjk)) {
+            chineseConverter.toSimplified("繁")
+        }
+
+        val parallelism = Runtime.getRuntime().availableProcessors().coerceIn(MIN_PARALLELISM, MAX_PARALLELISM)
+        val maxBatchChapters = parallelism * BATCH_CHAPTERS_PER_WORKER
         val needleHasAsciiLetter = needle.any { it.code < 128 && it.isLetter() }
+        val canSplitGiantChapters = !needle.contains('\n')
+        val giantChapterThreshold = if (needSimplified) {
+            GIANT_CHAPTER_CHAR_THRESHOLD
+        } else {
+            GIANT_CHAPTER_EXACT_THRESHOLD
+        }
         val hasReadingProgress = query.currentChapterIndex > 0 || query.currentCharOffset > 0
         val results = ArrayList<SearchMatch>()
         var scannedChapters = 0
@@ -109,6 +129,196 @@ class DefaultBookSearchEngine(
             return false
         }
 
+        suspend fun scanLoadedBatch(
+            loadedBatch: List<LoadedChapter>,
+            batchChars: Long,
+        ): List<List<SearchMatch>> {
+            if (loadedBatch.isEmpty()) return emptyList()
+
+            val workUnits = ArrayList<ScanWorkUnit>(loadedBatch.size * 2)
+            val chapterUnitStart = IntArray(loadedBatch.size)
+            val chapterUnitCount = IntArray(loadedBatch.size)
+
+            for (i in loadedBatch.indices) {
+                val loaded = loadedBatch[i]
+                val rawText = loaded.rawText
+                chapterUnitStart[i] = workUnits.size
+                if (rawText.isEmpty()) {
+                    chapterUnitCount[i] = 0
+                    continue
+                }
+
+                val displayTitle = if (query.convertOutputToSimplified) {
+                    chineseConverter.toSimplified(loaded.chapter.title)
+                } else {
+                    loaded.chapter.title
+                }
+
+                val shouldSplitChapter = canSplitGiantChapters && rawText.length >= giantChapterThreshold
+                if (shouldSplitChapter) {
+                    val ranges = splitIntoLineAlignedRanges(rawText, CHUNK_TARGET_CHARS)
+                    chapterUnitCount[i] = ranges.size
+                    for (range in ranges) {
+                        workUnits.add(
+                            ScanWorkUnit(
+                                chapter = loaded.chapter,
+                                rawText = rawText,
+                                sliceStart = range.first,
+                                sliceEnd = range.last + 1,
+                                displayTitle = displayTitle,
+                            ),
+                        )
+                    }
+                } else {
+                    chapterUnitCount[i] = 1
+                    workUnits.add(
+                        ScanWorkUnit(
+                            chapter = loaded.chapter,
+                            rawText = rawText,
+                            sliceStart = 0,
+                            sliceEnd = rawText.length,
+                            displayTitle = displayTitle,
+                        ),
+                    )
+                }
+            }
+
+            if (workUnits.isEmpty()) {
+                return List(loadedBatch.size) { emptyList() }
+            }
+
+            val unitResults = arrayOfNulls<List<SearchMatch>>(workUnits.size)
+            val useParallel = workUnits.size > 1 && batchChars >= MIN_PARALLEL_BATCH_CHARS
+
+            if (!useParallel) {
+                for (idx in workUnits.indices) {
+                    currentCoroutineContext().ensureActive()
+                    val unit = workUnits[idx]
+                    unitResults[idx] = findMatchesInSlice(
+                        chapter = unit.chapter,
+                        rawText = unit.rawText,
+                        sliceStart = unit.sliceStart,
+                        sliceEnd = unit.sliceEnd,
+                        displayTitle = unit.displayTitle,
+                        needle = needle,
+                        needleHasAsciiLetter = needleHasAsciiLetter,
+                        needSimplified = needSimplified,
+                        query = query,
+                    )
+                }
+            } else {
+                val workerCount = minOf(parallelism, workUnits.size)
+                val nextIndex = AtomicInteger(0)
+                coroutineScope {
+                    repeat(workerCount) {
+                        launch(Dispatchers.Default) {
+                            while (true) {
+                                ensureActive()
+                                val idx = nextIndex.getAndIncrement()
+                                if (idx >= workUnits.size) break
+                                val unit = workUnits[idx]
+                                unitResults[idx] = findMatchesInSlice(
+                                    chapter = unit.chapter,
+                                    rawText = unit.rawText,
+                                    sliceStart = unit.sliceStart,
+                                    sliceEnd = unit.sliceEnd,
+                                    displayTitle = unit.displayTitle,
+                                    needle = needle,
+                                    needleHasAsciiLetter = needleHasAsciiLetter,
+                                    needSimplified = needSimplified,
+                                    query = query,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val perChapterMatches = ArrayList<List<SearchMatch>>(loadedBatch.size)
+            for (i in loadedBatch.indices) {
+                val start = chapterUnitStart[i]
+                val count = chapterUnitCount[i]
+                when (count) {
+                    0 -> perChapterMatches.add(emptyList())
+                    1 -> perChapterMatches.add(unitResults[start] ?: emptyList())
+                    else -> {
+                        var totalSize = 0
+                        for (u in start until start + count) {
+                            totalSize += unitResults[u]?.size ?: 0
+                        }
+                        if (totalSize == 0) {
+                            perChapterMatches.add(emptyList())
+                        } else {
+                            val merged = ArrayList<SearchMatch>(totalSize)
+                            for (u in start until start + count) {
+                                unitResults[u]?.let { merged.addAll(it) }
+                            }
+                            perChapterMatches.add(merged)
+                        }
+                    }
+                }
+            }
+            return perChapterMatches
+        }
+
+        suspend fun scanChaptersInBatches(
+            session: BookContentStore.ReadSession,
+            chaptersToScan: List<Chapter>,
+            reverseChapterMatches: Boolean,
+            filterBeforeOnly: Boolean,
+            hasWorkAfterList: Boolean,
+        ) {
+            var cursor = 0
+            while (cursor < chaptersToScan.size && !truncated) {
+                currentCoroutineContext().ensureActive()
+
+                val batch = ArrayList<LoadedChapter>(minOf(maxBatchChapters, chaptersToScan.size - cursor))
+                var batchChars = 0L
+                while (cursor < chaptersToScan.size && batch.size < maxBatchChapters) {
+                    val chapter = chaptersToScan[cursor]
+                    val estimatedChars = chapter.charCount.toLong().coerceAtLeast(1L)
+                    if (batch.isNotEmpty() && batchChars + estimatedChars > MAX_BATCH_CHARS) {
+                        break
+                    }
+                    val rawText = session.readChapter(chapter)
+                    batch.add(LoadedChapter(chapter, rawText))
+                    batchChars += rawText.length
+                    cursor++
+                    if (batchChars >= MAX_BATCH_CHARS) {
+                        break
+                    }
+                }
+
+                val batchResults = scanLoadedBatch(batch, batchChars)
+
+                for (i in batch.indices) {
+                    val chapter = batch[i].chapter
+                    val rawMatches = batchResults[i]
+                    val filteredMatches = if (filterBeforeOnly && chapter.index == query.currentChapterIndex) {
+                        rawMatches.filter { it.isBeforeOrAtCurrent }
+                    } else {
+                        rawMatches
+                    }
+                    val orderedMatches = if (reverseChapterMatches) {
+                        filteredMatches.asReversed()
+                    } else {
+                        filteredMatches
+                    }
+
+                    scannedChapters++
+                    chaptersSinceLastEmit++
+
+                    val hasMoreWork = (i < batch.lastIndex) || (cursor < chaptersToScan.size) || hasWorkAfterList
+                    if (appendMatches(orderedMatches, hasMoreWork)) {
+                        break
+                    }
+                }
+                if (!truncated) {
+                    maybeEmitProgress()
+                }
+            }
+        }
+
         BookContentStore(contentFile).openReadSession().use { session ->
             when (query.sortMode) {
                 SearchSortMode.FIRST_OCCURRENCE -> {
@@ -118,52 +328,25 @@ class DefaultBookSearchEngine(
                         orderedChapters
                     }
 
-                    for (i in targetChapters.indices) {
-                        currentCoroutineContext().ensureActive()
-                        val chapter = targetChapters[i]
-                        val rawText = session.readChapter(chapter)
-                        val rawMatches = findMatchesInChapter(chapter, rawText, needle, needleHasAsciiLetter, query)
-                        val filteredMatches = if (!query.includeAfterCurrent && hasReadingProgress) {
-                            rawMatches.filter { it.isBeforeOrAtCurrent }
-                        } else {
-                            rawMatches
-                        }
-
-                        scannedChapters++
-                        chaptersSinceLastEmit++
-
-                        val hasMoreChapters = i < targetChapters.lastIndex
-                        if (appendMatches(filteredMatches, hasMoreChapters)) {
-                            break
-                        }
-                        maybeEmitProgress()
-                    }
+                    scanChaptersInBatches(
+                        session = session,
+                        chaptersToScan = targetChapters,
+                        reverseChapterMatches = false,
+                        filterBeforeOnly = !query.includeAfterCurrent && hasReadingProgress,
+                        hasWorkAfterList = false,
+                    )
                 }
 
                 SearchSortMode.MOST_RECENT -> {
                     if (!hasReadingProgress) {
                         // Case 2B: At book start (0, 0), scan from last chapter down to chapter 0 (descending offsets).
-                        for (i in orderedChapters.lastIndex downTo 0) {
-                            currentCoroutineContext().ensureActive()
-                            val chapter = orderedChapters[i]
-                            val rawText = session.readChapter(chapter)
-                            val descendingMatches = findMatchesInChapter(
-                                chapter,
-                                rawText,
-                                needle,
-                                needleHasAsciiLetter,
-                                query,
-                            ).asReversed()
-
-                            scannedChapters++
-                            chaptersSinceLastEmit++
-
-                            val hasMoreChapters = i > 0
-                            if (appendMatches(descendingMatches, hasMoreChapters)) {
-                                break
-                            }
-                            maybeEmitProgress()
-                        }
+                        scanChaptersInBatches(
+                            session = session,
+                            chaptersToScan = orderedChapters.asReversed(),
+                            reverseChapterMatches = true,
+                            filterBeforeOnly = false,
+                            hasWorkAfterList = false,
+                        )
                     } else {
                         // Case 2A: Mid-book reading progress.
                         val currentChapter = orderedChapters.firstOrNull { it.index == query.currentChapterIndex }
@@ -184,13 +367,10 @@ class DefaultBookSearchEngine(
                         if (currentChapter != null) {
                             currentCoroutineContext().ensureActive()
                             val rawText = session.readChapter(currentChapter)
-                            val allCurrentMatches = findMatchesInChapter(
-                                currentChapter,
-                                rawText,
-                                needle,
-                                needleHasAsciiLetter,
-                                query,
-                            )
+                            val allCurrentMatches = scanLoadedBatch(
+                                loadedBatch = listOf(LoadedChapter(currentChapter, rawText)),
+                                batchChars = rawText.length.toLong(),
+                            ).first()
                             val (beforeOrAt, after) = allCurrentMatches.partition { it.isBeforeOrAtCurrent }
                             currentAfterMatches = after
 
@@ -199,37 +379,22 @@ class DefaultBookSearchEngine(
 
                             val hasMoreAfterCurrentBefore = priorChapters.isNotEmpty() ||
                                 (query.includeAfterCurrent && (currentAfterMatches.isNotEmpty() || upcomingChapters.isNotEmpty()))
-                            if (appendMatches(beforeOrAt.asReversed(), hasMoreAfterCurrentBefore)) {
-                                // Stop early
-                            } else {
+                            if (!appendMatches(beforeOrAt.asReversed(), hasMoreAfterCurrentBefore)) {
                                 maybeEmitProgress()
                             }
                         }
 
                         // Phase 1B: Prior chapters from currentChapterIndex - 1 down to 0 (descending offsets).
-                        if (!truncated) {
-                            for (i in priorChapters.indices) {
-                                currentCoroutineContext().ensureActive()
-                                val chapter = priorChapters[i]
-                                val rawText = session.readChapter(chapter)
-                                val descendingMatches = findMatchesInChapter(
-                                    chapter,
-                                    rawText,
-                                    needle,
-                                    needleHasAsciiLetter,
-                                    query,
-                                ).asReversed()
-
-                                scannedChapters++
-                                chaptersSinceLastEmit++
-
-                                val hasMoreWork = i < priorChapters.lastIndex ||
-                                    (query.includeAfterCurrent && (currentAfterMatches.isNotEmpty() || upcomingChapters.isNotEmpty()))
-                                if (appendMatches(descendingMatches, hasMoreWork)) {
-                                    break
-                                }
-                                maybeEmitProgress()
-                            }
+                        if (!truncated && priorChapters.isNotEmpty()) {
+                            val hasUpcomingAfterPrior = query.includeAfterCurrent &&
+                                (currentAfterMatches.isNotEmpty() || upcomingChapters.isNotEmpty())
+                            scanChaptersInBatches(
+                                session = session,
+                                chaptersToScan = priorChapters,
+                                reverseChapterMatches = true,
+                                filterBeforeOnly = false,
+                                hasWorkAfterList = hasUpcomingAfterPrior,
+                            )
                         }
 
                         // Phase 2: Upcoming mentions (only if includeAfterCurrent == true).
@@ -241,28 +406,14 @@ class DefaultBookSearchEngine(
                                 }
                             }
 
-                            if (!truncated) {
-                                for (i in upcomingChapters.indices) {
-                                    currentCoroutineContext().ensureActive()
-                                    val chapter = upcomingChapters[i]
-                                    val rawText = session.readChapter(chapter)
-                                    val ascendingMatches = findMatchesInChapter(
-                                        chapter,
-                                        rawText,
-                                        needle,
-                                        needleHasAsciiLetter,
-                                        query,
-                                    )
-
-                                    scannedChapters++
-                                    chaptersSinceLastEmit++
-
-                                    val hasMoreChapters = i < upcomingChapters.lastIndex
-                                    if (appendMatches(ascendingMatches, hasMoreChapters)) {
-                                        break
-                                    }
-                                    maybeEmitProgress()
-                                }
+                            if (!truncated && upcomingChapters.isNotEmpty()) {
+                                scanChaptersInBatches(
+                                    session = session,
+                                    chaptersToScan = upcomingChapters,
+                                    reverseChapterMatches = false,
+                                    filterBeforeOnly = false,
+                                    hasWorkAfterList = false,
+                                )
                             }
                         }
                     }
@@ -288,48 +439,78 @@ class DefaultBookSearchEngine(
         )
     }.flowOn(Dispatchers.Default)
 
-    private fun findMatchesInChapter(
+    private fun findMatchesInSlice(
         chapter: Chapter,
         rawText: String,
+        sliceStart: Int,
+        sliceEnd: Int,
+        displayTitle: String,
         needle: String,
         needleHasAsciiLetter: Boolean,
+        needSimplified: Boolean,
         query: SearchQuery,
     ): List<SearchMatch> {
-        if (rawText.isEmpty()) return emptyList()
+        val isFullChapter = sliceStart == 0 && sliceEnd == rawText.length
+        val rawSlice = if (isFullChapter) rawText else rawText.substring(sliceStart, sliceEnd)
+        if (rawSlice.isEmpty()) return emptyList()
 
-        val needSimplified = query.crossScriptMatch || query.convertOutputToSimplified
-        val simplifiedText = if (needSimplified) chineseConverter.toSimplified(rawText) else rawText
-        val matchSource = if (query.crossScriptMatch || query.convertOutputToSimplified) simplifiedText else rawText
+        val simplifiedSlice = if (needSimplified) chineseConverter.toSimplified(rawSlice) else rawSlice
+        val matchSource = if (query.crossScriptMatch || query.convertOutputToSimplified) simplifiedSlice else rawSlice
         val matchText = if (needleHasAsciiLetter) matchSource.lowercase() else matchSource
-
-        val displayText = if (query.convertOutputToSimplified) simplifiedText else rawText
-        val displayTitle = if (query.convertOutputToSimplified) {
-            chineseConverter.toSimplified(chapter.title)
-        } else {
-            chapter.title
-        }
+        val displaySlice = if (query.convertOutputToSimplified) simplifiedSlice else rawSlice
 
         val matches = ArrayList<SearchMatch>()
         var searchFrom = 0
-        val sameLengthMapping = displayText.length == matchText.length
+        val sameLengthMapping = displaySlice.length == matchText.length
 
         while (searchFrom <= matchText.length - needle.length) {
             val matchStart = matchText.indexOf(needle, searchFrom)
             if (matchStart < 0) break
             val matchEnd = matchStart + needle.length
 
-            val displayStart: Int
-            val displayEnd: Int
+            val localDisplayStart: Int
+            val localDisplayEnd: Int
             if (sameLengthMapping) {
-                displayStart = matchStart
-                displayEnd = matchEnd
+                localDisplayStart = matchStart
+                localDisplayEnd = matchEnd
             } else {
-                displayStart = matchStart.coerceIn(0, displayText.length)
-                displayEnd = matchEnd.coerceIn(displayStart, displayText.length)
+                localDisplayStart = matchStart.coerceIn(0, displaySlice.length)
+                localDisplayEnd = matchEnd.coerceIn(localDisplayStart, displaySlice.length)
             }
 
-            val snippetResult = buildSnippet(displayText, displayStart, displayEnd)
-            val isBeforeOrAtCurrent = isBeforeOrAt(chapter.index, displayStart, query)
+            val absDisplayStart = sliceStart + localDisplayStart
+            val absDisplayEnd = sliceStart + localDisplayEnd
+
+            val snippetResult = when {
+                isFullChapter -> buildSnippet(displaySlice, localDisplayStart, localDisplayEnd)
+                !query.convertOutputToSimplified -> buildSnippet(
+                    text = rawText,
+                    matchStart = absDisplayStart.coerceIn(0, rawText.length),
+                    matchEnd = absDisplayEnd.coerceIn(0, rawText.length),
+                )
+                localDisplayStart > SNIPPET_BEFORE_CHARS &&
+                    localDisplayEnd + SNIPPET_AFTER_CHARS < displaySlice.length -> {
+                    buildSnippet(displaySlice, localDisplayStart, localDisplayEnd)
+                }
+                else -> {
+                    // Near a chunk edge with simplified output enabled: convert a small raw context window
+                    // so snippet characters and ellipsis match full-chapter rendering.
+                    val ctxStart = (absDisplayStart - SNIPPET_BEFORE_CHARS - 8).coerceAtLeast(0)
+                    val ctxEnd = (absDisplayEnd + SNIPPET_AFTER_CHARS + 8).coerceAtMost(rawText.length)
+                    val ctxSimplified = chineseConverter.toSimplified(rawText.substring(ctxStart, ctxEnd))
+                    val relStart = (absDisplayStart - ctxStart).coerceIn(0, ctxSimplified.length)
+                    val relEnd = (absDisplayEnd - ctxStart).coerceIn(relStart, ctxSimplified.length)
+                    buildSnippet(
+                        text = ctxSimplified,
+                        matchStart = relStart,
+                        matchEnd = relEnd,
+                        hasMoreBefore = ctxStart > 0,
+                        hasMoreAfter = ctxEnd < rawText.length,
+                    )
+                }
+            }
+
+            val isBeforeOrAtCurrent = isBeforeOrAt(chapter.index, absDisplayStart, query)
             val chapterDelta = chapter.index - query.currentChapterIndex
 
             matches.add(
@@ -337,8 +518,8 @@ class DefaultBookSearchEngine(
                     bookId = query.bookId,
                     chapterIndex = chapter.index,
                     chapterTitle = displayTitle,
-                    charOffsetInChapter = displayStart,
-                    globalCharOffset = chapter.globalCharStart + displayStart.toLong(),
+                    charOffsetInChapter = absDisplayStart,
+                    globalCharOffset = chapter.globalCharStart + absDisplayStart.toLong(),
                     snippet = snippetResult.snippet,
                     matchStartInSnippet = snippetResult.matchStartInSnippet,
                     matchEndInSnippet = snippetResult.matchEndInSnippet,
@@ -351,6 +532,35 @@ class DefaultBookSearchEngine(
         }
 
         return matches
+    }
+
+    private fun splitIntoLineAlignedRanges(text: String, targetChunkChars: Int): List<IntRange> {
+        val len = text.length
+        if (len <= targetChunkChars) return listOf(0 until len)
+        val ranges = ArrayList<IntRange>((len / targetChunkChars) + 2)
+        var start = 0
+        while (start < len) {
+            val idealEnd = (start + targetChunkChars).coerceAtMost(len)
+            val end = if (idealEnd >= len) {
+                len
+            } else {
+                val maxLookahead = (idealEnd + MAX_NEWLINE_LOOKAHEAD).coerceAtMost(len)
+                val nextNewline = text.indexOf('\n', idealEnd)
+                if (nextNewline in idealEnd until maxLookahead) {
+                    nextNewline + 1
+                } else {
+                    val prevNewline = text.lastIndexOf('\n', idealEnd)
+                    if (prevNewline > start) {
+                        prevNewline + 1
+                    } else {
+                        len
+                    }
+                }
+            }
+            ranges.add(start until end)
+            start = end
+        }
+        return ranges
     }
 
     private fun isBeforeOrAt(
@@ -366,6 +576,8 @@ class DefaultBookSearchEngine(
         text: String,
         matchStart: Int,
         matchEnd: Int,
+        hasMoreBefore: Boolean = false,
+        hasMoreAfter: Boolean = false,
     ): SnippetResult {
         val safeStart = matchStart.coerceIn(0, text.length)
         val safeEnd = matchEnd.coerceIn(safeStart, text.length)
@@ -373,8 +585,8 @@ class DefaultBookSearchEngine(
         val windowStart = (safeStart - SNIPPET_BEFORE_CHARS).coerceAtLeast(0)
         val windowEnd = (safeEnd + SNIPPET_AFTER_CHARS).coerceAtMost(text.length)
 
-        val hasLeadingTruncation = windowStart > 0
-        val hasTrailingTruncation = windowEnd < text.length
+        val hasLeadingTruncation = windowStart > 0 || hasMoreBefore
+        val hasTrailingTruncation = windowEnd < text.length || hasMoreAfter
 
         val cleaned = StringBuilder(windowEnd - windowStart + 2)
         if (hasLeadingTruncation) {
@@ -427,6 +639,19 @@ class DefaultBookSearchEngine(
         )
     }
 
+    private data class LoadedChapter(
+        val chapter: Chapter,
+        val rawText: String,
+    )
+
+    private data class ScanWorkUnit(
+        val chapter: Chapter,
+        val rawText: String,
+        val sliceStart: Int,
+        val sliceEnd: Int,
+        val displayTitle: String,
+    )
+
     private data class SnippetResult(
         val snippet: String,
         val matchStartInSnippet: Int,
@@ -437,5 +662,16 @@ class DefaultBookSearchEngine(
         const val SNIPPET_BEFORE_CHARS = 24
         const val SNIPPET_AFTER_CHARS = 48
         const val PROGRESS_EMIT_CHAPTER_INTERVAL = 10
+
+        const val MIN_PARALLELISM = 2
+        const val MAX_PARALLELISM = 6
+        const val BATCH_CHAPTERS_PER_WORKER = 3
+        const val MAX_BATCH_CHARS = 1_000_000L
+        const val MIN_PARALLEL_BATCH_CHARS = 8_000L
+        const val GIANT_CHAPTER_CHAR_THRESHOLD = 40_000
+        const val GIANT_CHAPTER_EXACT_THRESHOLD = 160_000
+        const val CHUNK_TARGET_CHARS = 32_000
+        const val MAX_NEWLINE_LOOKAHEAD = 4_096
     }
 }
+

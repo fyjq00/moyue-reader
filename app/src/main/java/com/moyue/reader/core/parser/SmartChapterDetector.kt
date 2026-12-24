@@ -385,12 +385,49 @@ object SmartChapterDetector {
 
         if (hasInnerClausePunctuationInSuffix(trimmed)) return true
         val stripped = stripTrailingBracketSuffixes(trimmed)
-        if (hasMidLineSentencePunctuation(stripped)) return true
+        if (hasMidLineSentencePunctuation(stripped)) {
+            if (!isClassicCoupletTitle(hasSeparator, afterSeparator, stripped)) {
+                return true
+            }
+        }
 
         val lastChar = stripped.lastOrNull() ?: return false
         if (lastChar !in SENTENCE_END_PUNCTUATION) return false
         if (lastChar == '。' || lastChar == '，' || lastChar == '；') return true
         return !(stripped.length <= 24 && STRICT_ZHANG_REGEX.matches(stripped))
+    }
+
+    /**
+     * Recognizes traditional Chinese couplet chapter titles such as
+     * `第一回：宴桃園豪傑三結義，斬黃巾英雄首立功` or `第一回 灵根育孕源流出，心性修持大道生`:
+     * - Must have a proper title separator after `第X回/章`
+     * - Total stripped length <= 42
+     * - Zero hard sentence punctuation (`。`, `！`, `？`, `；`)
+     * - Exactly one comma (`，` or `,`) splitting two concise balanced clauses (each 2..16 chars)
+     */
+    private fun isClassicCoupletTitle(
+        hasSeparator: Boolean,
+        afterSeparator: String,
+        strippedFull: String,
+    ): Boolean {
+        if (!hasSeparator || strippedFull.length > 42) return false
+        val titleBody = stripTrailingBracketSuffixes(afterSeparator).trim()
+        if (titleBody.isEmpty()) return false
+        if (titleBody.any { it == '。' || it == '！' || it == '？' || it == '；' || it == '!' || it == '?' }) {
+            return false
+        }
+        var commaIndex = -1
+        var commaCount = 0
+        for (i in titleBody.indices) {
+            if (titleBody[i] == '，' || titleBody[i] == ',') {
+                commaIndex = i
+                commaCount++
+            }
+        }
+        if (commaCount != 1) return false
+        val left = titleBody.substring(0, commaIndex).trim()
+        val right = titleBody.substring(commaIndex + 1).trim()
+        return left.length in 2..16 && right.length in 2..16
     }
 
     private fun buildChaptersFromMarkers(

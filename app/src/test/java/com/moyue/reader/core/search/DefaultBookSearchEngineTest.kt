@@ -449,4 +449,143 @@ class DefaultBookSearchEngineTest {
         assertTrue(match.matchStartInSnippet in 0..match.matchEndInSnippet)
         assertTrue(match.matchEndInSnippet <= match.snippet.length)
     }
+
+    @Test
+    fun multiCoreParallelBatchAndGiantChapterChunking_preserveExactDeterministicOrder() = runTest {
+        // 30 normal chapters (~600 chars each, > 18k total) to exercise parallel multi-chapter batching,
+        // plus 2 giant chapters (~90k chars each) to exercise intra-chapter newline chunking.
+        val fillerLine = "風雲際會，群雄逐鹿中原，江山如畫英雄輩出。\n"
+        val chapterPairs = ArrayList<Pair<String, String>>(32)
+
+        for (i in 0 until 30) {
+            val body = buildString {
+                append(fillerLine.repeat(12))
+                append("第${i}回開篇：無雙劍初現江湖。\n")
+                append(fillerLine.repeat(12))
+                append("第${i}回尾聲：再論無雙劍傳說。\n")
+            }
+            chapterPairs.add("第${i}章 並列測試" to body)
+        }
+
+        // Giant chapter 30 (~90,000 chars): place matches near start, chunk boundaries (~32k, ~64k), and end.
+        val giantBody30 = buildString {
+            append("開頭處便見無雙劍光芒。\n")
+            append(fillerLine.repeat(1450)) // ~32,000 chars -> right near chunk 0/1 boundary
+            append("中段邊界處亦有無雙劍現身。\n")
+            append(fillerLine.repeat(1450)) // ~64,000 chars -> right near chunk 1/2 boundary
+            append("後段深處藏有無雙劍秘聞。\n")
+            append(fillerLine.repeat(1200))
+            append("結尾處收束於無雙劍。")
+        }
+        chapterPairs.add("第30章 巨章上" to giantBody30)
+
+        // Giant chapter 31 (~90,000 chars)
+        val giantBody31 = buildString {
+            append(fillerLine.repeat(1450))
+            append("巨章下中段再見無雙劍影。\n")
+            append(fillerLine.repeat(1450))
+            append("巨章下終局再提無雙劍。")
+        }
+        chapterPairs.add("第31章 巨章下" to giantBody31)
+
+        val (contentFile, chapters) = writeBook(chapterPairs)
+        // Total matches: 30 * 2 + 4 + 2 = 66
+        val firstState = engine.search(
+            contentFile,
+            chapters,
+            SearchQuery(
+                bookId = "book-1",
+                keyword = "无双剑",
+                sortMode = SearchSortMode.FIRST_OCCURRENCE,
+                currentChapterIndex = 20,
+                currentCharOffset = 0,
+                convertOutputToSimplified = true,
+                crossScriptMatch = true,
+            ),
+        ).toList().last()
+
+        assertFalse(firstState.isSearching)
+        assertFalse(firstState.truncated)
+        assertEquals(32, firstState.scannedChapters)
+        assertEquals(66, firstState.matches.size)
+        for (i in 1 until firstState.matches.size) {
+            assertTrue(
+                "Expected strictly ascending globalCharOffset at index $i",
+                firstState.matches[i].globalCharOffset > firstState.matches[i - 1].globalCharOffset,
+            )
+        }
+        for (m in firstState.matches) {
+            assertEquals(
+                "无双剑",
+                m.snippet.substring(m.matchStartInSnippet, m.matchEndInSnippet),
+            )
+        }
+
+        // Verify MOST_RECENT anchored inside giant chapter 30 (middle offset)
+        val ch30MidOffset = giantBody30.indexOf("後段深處")
+        val recentState = engine.search(
+            contentFile,
+            chapters,
+            SearchQuery(
+                bookId = "book-1",
+                keyword = "无双剑",
+                sortMode = SearchSortMode.MOST_RECENT,
+                currentChapterIndex = 30,
+                currentCharOffset = ch30MidOffset,
+                includeAfterCurrent = true,
+                convertOutputToSimplified = false,
+                crossScriptMatch = true,
+            ),
+        ).toList().last()
+
+        assertFalse(recentState.isSearching)
+        assertFalse(recentState.truncated)
+        assertEquals(66, recentState.matches.size)
+        // Before/at (30, ch30MidOffset): ch30 first 2 matches + ch0..29 (60) = 62
+        assertEquals(62, recentState.beforeCurrentCount)
+        // After: ch30 last 2 matches + ch31 (2) = 4
+        assertEquals(4, recentState.afterCurrentCount)
+
+        // Phase 1 must be strictly descending by globalCharOffset
+        val phase1 = recentState.matches.take(62)
+        for (i in 1 until phase1.size) {
+            assertTrue(
+                "Expected strictly descending Phase 1 at index $i",
+                phase1[i].globalCharOffset < phase1[i - 1].globalCharOffset,
+            )
+        }
+        // Phase 2 must be strictly ascending by globalCharOffset
+        val phase2 = recentState.matches.drop(62)
+        for (i in 1 until phase2.size) {
+            assertTrue(
+                "Expected strictly ascending Phase 2 at index $i",
+                phase2[i].globalCharOffset > phase2[i - 1].globalCharOffset,
+            )
+        }
+        // Traditional display snippets preserved when convertOutputToSimplified = false
+        for (m in recentState.matches) {
+            assertEquals(
+                "無雙劍",
+                m.snippet.substring(m.matchStartInSnippet, m.matchEndInSnippet),
+            )
+        }
+
+        // Truncation across multi-core batches must cap at exact maxResults
+        val truncatedState = engine.search(
+            contentFile,
+            chapters,
+            SearchQuery(
+                bookId = "book-1",
+                keyword = "无双剑",
+                sortMode = SearchSortMode.FIRST_OCCURRENCE,
+                currentChapterIndex = 0,
+                currentCharOffset = 0,
+                maxResults = 15,
+            ),
+        ).toList().last()
+        assertTrue(truncatedState.truncated)
+        assertEquals(15, truncatedState.matches.size)
+        assertEquals(firstState.matches.take(15).map { it.globalCharOffset }, truncatedState.matches.map { it.globalCharOffset })
+    }
 }
+
