@@ -3,6 +3,8 @@ package com.moyue.reader.data.local
 import android.content.Context
 import android.content.SharedPreferences
 import com.moyue.reader.domain.model.BookshelfLayoutMode
+import com.moyue.reader.domain.model.ComicReadingMode
+import com.moyue.reader.domain.model.ComicScaleType
 import com.moyue.reader.domain.model.ReaderSettings
 import com.moyue.reader.domain.model.ReaderTheme
 import com.moyue.reader.domain.model.ReadingMode
@@ -68,6 +70,30 @@ class ReaderPreferencesStore(
         update { it.copy(bookshelfLayoutMode = mode) }
     }
 
+    fun setComicReadingMode(mode: ComicReadingMode) {
+        update { it.copy(comicReadingMode = mode) }
+    }
+
+    fun setComicAutoTrimMargins(enabled: Boolean) {
+        update { it.copy(comicAutoTrimMargins = enabled) }
+    }
+
+    fun setComicSplitSpreads(enabled: Boolean) {
+        update { it.copy(comicSplitSpreads = enabled) }
+    }
+
+    fun setComicVolumeKeyPaging(enabled: Boolean) {
+        update { it.copy(comicVolumeKeyPaging = enabled) }
+    }
+
+    fun setComicDarkBackground(enabled: Boolean) {
+        update { it.copy(comicDarkBackground = enabled) }
+    }
+
+    fun setComicScaleType(scaleType: ComicScaleType) {
+        update { it.copy(comicScaleType = scaleType) }
+    }
+
     fun update(transform: (ReaderSettings) -> ReaderSettings) {
         synchronized(lock) {
             val updated = transform(_settings.value)
@@ -100,6 +126,16 @@ class ReaderPreferencesStore(
             BookshelfLayoutMode.entries.firstOrNull { it.name == name }
         } ?: defaults.bookshelfLayoutMode
 
+        val comicModeName = prefs.getString(KEY_COMIC_READING_MODE, defaults.comicReadingMode.name)
+        val comicMode = comicModeName?.let { name ->
+            ComicReadingMode.entries.firstOrNull { it.name == name }
+        } ?: defaults.comicReadingMode
+
+        val comicScaleName = prefs.getString(KEY_COMIC_SCALE_TYPE, defaults.comicScaleType.name)
+        val comicScale = comicScaleName?.let { name ->
+            ComicScaleType.entries.firstOrNull { it.name == name }
+        } ?: defaults.comicScaleType
+
         return ReaderSettings(
             fontSizeSp = prefs.getFloat(KEY_FONT_SIZE_SP, defaults.fontSizeSp),
             lineHeightMultiplier = prefs.getFloat(
@@ -127,6 +163,24 @@ class ReaderPreferencesStore(
             ),
             keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, defaults.keepScreenOn),
             bookshelfLayoutMode = layoutMode,
+            comicReadingMode = comicMode,
+            comicAutoTrimMargins = prefs.getBoolean(
+                KEY_COMIC_AUTO_TRIM_MARGINS,
+                defaults.comicAutoTrimMargins,
+            ),
+            comicSplitSpreads = prefs.getBoolean(
+                KEY_COMIC_SPLIT_SPREADS,
+                defaults.comicSplitSpreads,
+            ),
+            comicVolumeKeyPaging = prefs.getBoolean(
+                KEY_COMIC_VOLUME_KEY_PAGING,
+                defaults.comicVolumeKeyPaging,
+            ),
+            comicDarkBackground = prefs.getBoolean(
+                KEY_COMIC_DARK_BACKGROUND,
+                defaults.comicDarkBackground,
+            ),
+            comicScaleType = comicScale,
         )
     }
 
@@ -143,6 +197,12 @@ class ReaderPreferencesStore(
             .putBoolean(KEY_CROSS_SCRIPT_SEARCH, settings.crossScriptSearch)
             .putBoolean(KEY_KEEP_SCREEN_ON, settings.keepScreenOn)
             .putString(KEY_BOOKSHELF_LAYOUT_MODE, settings.bookshelfLayoutMode.name)
+            .putString(KEY_COMIC_READING_MODE, settings.comicReadingMode.name)
+            .putBoolean(KEY_COMIC_AUTO_TRIM_MARGINS, settings.comicAutoTrimMargins)
+            .putBoolean(KEY_COMIC_SPLIT_SPREADS, settings.comicSplitSpreads)
+            .putBoolean(KEY_COMIC_VOLUME_KEY_PAGING, settings.comicVolumeKeyPaging)
+            .putBoolean(KEY_COMIC_DARK_BACKGROUND, settings.comicDarkBackground)
+            .putString(KEY_COMIC_SCALE_TYPE, settings.comicScaleType.name)
             .apply()
     }
 
@@ -160,5 +220,11 @@ class ReaderPreferencesStore(
         private const val KEY_CROSS_SCRIPT_SEARCH = "cross_script_search"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_BOOKSHELF_LAYOUT_MODE = "bookshelf_layout_mode"
+        private const val KEY_COMIC_READING_MODE = "comic_reading_mode"
+        private const val KEY_COMIC_AUTO_TRIM_MARGINS = "comic_auto_trim_margins"
+        private const val KEY_COMIC_SPLIT_SPREADS = "comic_split_spreads"
+        private const val KEY_COMIC_VOLUME_KEY_PAGING = "comic_volume_key_paging"
+        private const val KEY_COMIC_DARK_BACKGROUND = "comic_dark_background"
+        private const val KEY_COMIC_SCALE_TYPE = "comic_scale_type"
     }
 }

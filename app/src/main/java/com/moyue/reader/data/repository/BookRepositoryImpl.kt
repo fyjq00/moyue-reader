@@ -1,9 +1,14 @@
 package com.moyue.reader.data.repository
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.room.withTransaction
+import com.moyue.reader.core.comic.ComicArchiveIndexer
+import com.moyue.reader.core.comic.ComicFormatDetector
+import com.moyue.reader.core.comic.ComicManifest
+import com.moyue.reader.core.comic.ComicManifestStore
 import com.moyue.reader.core.parser.BookParser
 import com.moyue.reader.core.search.BookSearchEngine
 import com.moyue.reader.core.storage.BookContentStore
@@ -64,7 +69,10 @@ class BookRepositoryImpl(
     override fun observeCollections(): Flow<List<BookCollection>> =
         database.bookCollectionDao().observeAll().map { entities -> entities.map { it.toDomain() } }
 
-    override suspend fun createCollection(name: String): BookCollection = withContext(Dispatchers.IO) {
+    override suspend fun createCollection(
+        name: String,
+        shelfType: String,
+    ): BookCollection = withContext(Dispatchers.IO) {
         val trimmed = name.trim()
         require(trimmed.isNotEmpty()) { "书集名称不能为空" }
         val now = System.currentTimeMillis()
@@ -73,6 +81,7 @@ class BookRepositoryImpl(
             name = trimmed,
             createdAt = now,
             updatedAt = now,
+            shelfType = shelfType,
         )
         database.bookCollectionDao().upsert(entity)
         entity.toDomain()
@@ -190,6 +199,35 @@ class BookRepositoryImpl(
         customChapterRegex: String?,
     ): Book = withContext(Dispatchers.IO) {
         val displayName = resolveDisplayName(uri)
+        val fileSize = resolveFileSize(uri)
+        val header = ByteArray(16)
+        val headerLen = context.contentResolver.openInputStream(uri)?.use { stream ->
+            stream.read(header)
+        } ?: throw IllegalArgumentException("无法读取所选文件流：$uri")
+
+        val basicFormat = ComicFormatDetector.detectBasicFormat(displayName, header, headerLen)
+        val resolvedFormat = if (basicFormat == BookFormat.EPUB) {
+            val isComicEpub = runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    java.io.FileInputStream(pfd.fileDescriptor).channel.use { ch ->
+                        ComicFormatDetector.isComicEpub(ch)
+                    }
+                } ?: false
+            }.getOrDefault(false)
+            if (isComicEpub) BookFormat.COMIC_EPUB else BookFormat.EPUB
+        } else {
+            basicFormat
+        }
+
+        if (resolvedFormat != null && resolvedFormat.isComic) {
+            return@withContext importComicUri(
+                uri = uri,
+                displayName = displayName,
+                format = resolvedFormat,
+                fileSize = fileSize,
+            )
+        }
+
         val inputStream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalArgumentException("Unable to open input stream for URI: $uri")
         inputStream.use { stream ->
@@ -201,9 +239,190 @@ class BookRepositoryImpl(
         file: File,
         customChapterRegex: String?,
     ): Book = withContext(Dispatchers.IO) {
+        val header = ByteArray(16)
+        val headerLen = file.inputStream().use { it.read(header) }.coerceAtLeast(0)
+        val basicFormat = ComicFormatDetector.detectBasicFormat(file.name, header, headerLen)
+        val resolvedFormat = if (basicFormat == BookFormat.EPUB) {
+            val isComicEpub = runCatching {
+                java.nio.channels.FileChannel.open(
+                    file.toPath(),
+                    java.nio.file.StandardOpenOption.READ,
+                ).use { ch -> ComicFormatDetector.isComicEpub(ch) }
+            }.getOrDefault(false)
+            if (isComicEpub) BookFormat.COMIC_EPUB else BookFormat.EPUB
+        } else {
+            basicFormat
+        }
+
+        if (resolvedFormat != null && resolvedFormat.isComic) {
+            val bookId = UUID.randomUUID().toString()
+            val bookDir = File(context.filesDir, "books/$bookId")
+            try {
+                bookDir.mkdirs()
+                val safeName = sanitizeFileName(file.name)
+                val localCopy = File(bookDir, safeName)
+                file.copyTo(localCopy, overwrite = true)
+                val fallbackTitle = safeName.substringBeforeLast('.').ifBlank { safeName }
+                val indexed = ComicArchiveIndexer.indexFile(
+                    file = localCopy,
+                    outputDir = bookDir,
+                    format = resolvedFormat,
+                    fallbackTitle = fallbackTitle,
+                )
+                return@withContext persistIndexedComic(
+                    bookId = bookId,
+                    bookDir = bookDir,
+                    indexed = indexed,
+                    sourceFilePath = localCopy.absolutePath,
+                    sourceUri = null,
+                )
+            } catch (t: Throwable) {
+                bookDir.deleteRecursively()
+                throw t
+            }
+        }
+
         file.inputStream().use { stream ->
             importBook(stream, file.name, customChapterRegex)
         }
+    }
+
+    override suspend fun importComicFolder(treeUri: Uri): Book = withContext(Dispatchers.IO) {
+        val bookId = UUID.randomUUID().toString()
+        val bookDir = File(context.filesDir, "books/$bookId")
+        try {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            val indexed = ComicArchiveIndexer.indexFolder(
+                context = context,
+                treeUri = treeUri,
+                outputDir = bookDir,
+            )
+            persistIndexedComic(
+                bookId = bookId,
+                bookDir = bookDir,
+                indexed = indexed,
+                sourceFilePath = "",
+                sourceUri = treeUri.toString(),
+            )
+        } catch (t: Throwable) {
+            bookDir.deleteRecursively()
+            throw t
+        }
+    }
+
+    override suspend fun updateComicReadingMode(bookId: String, mode: String?) {
+        withContext(Dispatchers.IO) {
+            database.bookDao().updateComicReadingMode(bookId = bookId, mode = mode)
+        }
+    }
+
+    private suspend fun importComicUri(
+        uri: Uri,
+        displayName: String,
+        format: BookFormat,
+        fileSize: Long,
+    ): Book {
+        val bookId = UUID.randomUUID().toString()
+        val bookDir = File(context.filesDir, "books/$bookId")
+        val safeName = sanitizeFileName(displayName)
+        val fallbackTitle = safeName.substringBeforeLast('.').ifBlank { safeName }
+
+        try {
+            bookDir.mkdirs()
+
+            val hasPersistablePermission = runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+                true
+            }.getOrDefault(false)
+
+            if (hasPersistablePermission) {
+                val directIndexed = runCatching {
+                    ComicArchiveIndexer.indexUri(
+                        context = context,
+                        uri = uri,
+                        outputDir = bookDir,
+                        format = format,
+                        fallbackTitle = fallbackTitle,
+                        knownSizeBytes = fileSize,
+                    )
+                }
+                if (directIndexed.isSuccess) {
+                    return persistIndexedComic(
+                        bookId = bookId,
+                        bookDir = bookDir,
+                        indexed = directIndexed.getOrThrow(),
+                        sourceFilePath = "",
+                        sourceUri = uri.toString(),
+                    )
+                }
+            }
+
+            // Fallback: copy transient/non-seekable external URI into private storage
+            val localCopy = File(bookDir, safeName)
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalArgumentException("无法读取外部漫画文件流")
+            stream.use { input ->
+                localCopy.outputStream().use { output -> input.copyTo(output) }
+            }
+            val indexed = ComicArchiveIndexer.indexFile(
+                file = localCopy,
+                outputDir = bookDir,
+                format = format,
+                fallbackTitle = fallbackTitle,
+            )
+            return persistIndexedComic(
+                bookId = bookId,
+                bookDir = bookDir,
+                indexed = indexed,
+                sourceFilePath = localCopy.absolutePath,
+                sourceUri = null,
+            )
+        } catch (t: Throwable) {
+            bookDir.deleteRecursively()
+            throw t
+        }
+    }
+
+    private suspend fun persistIndexedComic(
+        bookId: String,
+        bookDir: File,
+        indexed: com.moyue.reader.core.comic.IndexedComicResult,
+        sourceFilePath: String,
+        sourceUri: String?,
+    ): Book {
+        val manifestFile = File(bookDir, ComicManifest.MANIFEST_FILE_NAME)
+        ComicManifestStore.write(manifestFile, indexed.manifest)
+        val now = System.currentTimeMillis()
+        val bookEntity = BookEntity(
+            id = bookId,
+            title = indexed.manifest.title,
+            author = indexed.manifest.author,
+            format = indexed.manifest.format.name,
+            sourceFilePath = sourceFilePath,
+            contentFilePath = manifestFile.absolutePath,
+            coverPath = indexed.coverPath,
+            detectedCharset = "BINARY",
+            totalChapters = indexed.manifest.pages.size,
+            totalCharCount = indexed.fileSizeBytes,
+            currentChapterIndex = 0,
+            currentCharOffset = 0,
+            lastReadTime = 0L,
+            addedTime = now,
+            convertToSimplifiedOverride = null,
+            customChapterRegex = null,
+            sourceUri = sourceUri,
+            comicReadingMode = null,
+        )
+        database.bookDao().upsert(bookEntity)
+        return bookEntity.toDomain()
     }
 
     override fun observeChapters(bookId: String): Flow<List<Chapter>> =
@@ -317,11 +536,17 @@ class BookRepositoryImpl(
             database.bookDao().deleteById(bookId)
             evictBookFromCache(bookId)
 
+            val privateRoot = context.filesDir.absolutePath
             if (book != null) {
-                File(book.contentFilePath).parentFile?.deleteRecursively()
-                File(book.sourceFilePath).parentFile?.deleteRecursively()
+                if (book.contentFilePath.isNotBlank() && book.contentFilePath.startsWith(privateRoot)) {
+                    File(book.contentFilePath).parentFile?.deleteRecursively()
+                }
+                if (book.sourceFilePath.isNotBlank() && book.sourceFilePath.startsWith(privateRoot)) {
+                    File(book.sourceFilePath).parentFile?.deleteRecursively()
+                }
             }
             File(context.filesDir, "books/$bookId").deleteRecursively()
+            File(context.cacheDir, "comic_pages/$bookId").deleteRecursively()
         }
     }
 
@@ -392,6 +617,24 @@ class BookRepositoryImpl(
             database.chapterDao().getByBookId(query.bookId).map { it.toDomain() }
         }
         emitAll(searchEngine.search(File(book.contentFilePath), chapters, query))
+    }
+
+    private fun resolveFileSize(uri: Uri): Long {
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.SIZE),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && !cursor.isNull(idx)) {
+                    return cursor.getLong(idx).coerceAtLeast(0L)
+                }
+            }
+        }
+        return 0L
     }
 
     private fun resolveDisplayName(uri: Uri): String {

@@ -38,6 +38,8 @@ import androidx.navigation.navArgument
 import com.moyue.reader.di.AppContainer
 import com.moyue.reader.ui.bookshelf.BookshelfScreen
 import com.moyue.reader.ui.bookshelf.BookshelfViewModel
+import com.moyue.reader.ui.comic.ComicReaderScreen
+import com.moyue.reader.ui.comic.ComicReaderViewModel
 import com.moyue.reader.ui.reader.ReaderScreen
 import com.moyue.reader.ui.reader.ReaderViewModel
 import com.moyue.reader.ui.search.SearchScreen
@@ -55,9 +57,12 @@ import java.io.File
 private object MoYueRoutes {
     const val BOOKSHELF = "bookshelf"
     const val READER = "reader/{bookId}"
+    const val COMIC_READER = "comic/{bookId}"
     const val SEARCH = "search/{bookId}/{chapterIndex}/{charOffset}"
 
     fun reader(bookId: String): String = "reader/${Uri.encode(bookId)}"
+
+    fun comicReader(bookId: String): String = "comic/${Uri.encode(bookId)}"
 
     fun search(
         bookId: String,
@@ -173,7 +178,12 @@ fun MoYueNavHost(
                         }
                         existingMatch ?: appContainer.bookRepository.importBook(uri)
                     }
-                    navController.navigate(MoYueRoutes.reader(targetBook.id)) {
+                    val targetRoute = if (targetBook.isComic) {
+                        MoYueRoutes.comicReader(targetBook.id)
+                    } else {
+                        MoYueRoutes.reader(targetBook.id)
+                    }
+                    navController.navigate(targetRoute) {
                         popUpTo(MoYueRoutes.BOOKSHELF) {
                             inclusive = false
                         }
@@ -183,7 +193,7 @@ fun MoYueNavHost(
                     throw ce
                 } catch (t: Throwable) {
                     importErrorMessage = t.message?.takeIf { it.isNotBlank() }
-                        ?: "无法读取或解析该文件，请确认其为有效的 TXT 或 EPUB 电子书。"
+                        ?: "无法读取或解析该文件，请确认其为支持的电子书或漫画格式。"
                 } finally {
                     isImportingExternal = false
                 }
@@ -207,8 +217,37 @@ fun MoYueNavHost(
             BookshelfScreen(
                 viewModel = viewModel,
                 onOpenBook = { book ->
-                    navController.navigate(MoYueRoutes.reader(book.id))
+                    if (book.isComic) {
+                        navController.navigate(MoYueRoutes.comicReader(book.id))
+                    } else {
+                        navController.navigate(MoYueRoutes.reader(book.id))
+                    }
                 },
+            )
+        }
+
+        composable(
+            route = MoYueRoutes.COMIC_READER,
+            arguments = listOf(
+                navArgument("bookId") { type = NavType.StringType },
+            ),
+        ) { backStackEntry ->
+            val encodedBookId = backStackEntry.arguments?.getString("bookId").orEmpty()
+            val bookId = Uri.decode(encodedBookId)
+
+            val comicViewModel: ComicReaderViewModel = viewModel(
+                factory = ComicReaderViewModel.factory(
+                    context = context,
+                    bookId = bookId,
+                    bookRepository = appContainer.bookRepository,
+                    preferencesStore = appContainer.preferencesStore,
+                    applicationScope = appContainer.applicationScope,
+                ),
+            )
+
+            ComicReaderScreen(
+                viewModel = comicViewModel,
+                onBack = { navController.popBackStack() },
             )
         }
 

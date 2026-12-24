@@ -22,7 +22,10 @@ interface BookRepository {
 
     fun observeCollections(): Flow<List<BookCollection>>
 
-    suspend fun createCollection(name: String): BookCollection
+    suspend fun createCollection(
+        name: String,
+        shelfType: String = "NOVEL",
+    ): BookCollection
 
     suspend fun renameCollection(collectionId: String, newName: String)
 
@@ -47,6 +50,10 @@ interface BookRepository {
         file: File,
         customChapterRegex: String? = null,
     ): Book
+
+    suspend fun importComicFolder(treeUri: Uri): Book
+
+    suspend fun updateComicReadingMode(bookId: String, mode: String?)
 
     fun observeChapters(bookId: String): Flow<List<Chapter>>
 

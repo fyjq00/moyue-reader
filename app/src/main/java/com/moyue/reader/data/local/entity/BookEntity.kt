@@ -25,4 +25,8 @@ data class BookEntity(
     val customChapterRegex: String? = null,
     @ColumnInfo(name = "collection_id")
     val collectionId: String? = null,
+    @ColumnInfo(name = "source_uri")
+    val sourceUri: String? = null,
+    @ColumnInfo(name = "comic_reading_mode")
+    val comicReadingMode: String? = null,
 )

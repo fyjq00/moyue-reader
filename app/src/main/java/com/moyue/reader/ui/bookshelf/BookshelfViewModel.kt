@@ -10,6 +10,7 @@ import com.moyue.reader.data.local.ReaderPreferencesStore
 import com.moyue.reader.domain.model.Book
 import com.moyue.reader.domain.model.BookCollection
 import com.moyue.reader.domain.model.BookshelfLayoutMode
+import com.moyue.reader.domain.model.BookshelfTab
 import com.moyue.reader.domain.model.ReaderSettings
 import com.moyue.reader.domain.repository.BookRepository
 import kotlinx.coroutines.Dispatchers
@@ -57,6 +58,7 @@ sealed interface BookshelfEntry {
 }
 
 data class BookshelfUiState(
+    val activeTab: BookshelfTab = BookshelfTab.NOVEL,
     val shelfEntries: List<BookshelfEntry> = emptyList(),
     val searchResults: List<BookshelfBookItem> = emptyList(),
     val activeCollection: BookCollection? = null,
@@ -67,6 +69,8 @@ data class BookshelfUiState(
     val collectionDisplayNames: Map<String, String> = emptyMap(),
     val collectionBookCounts: Map<String, Int> = emptyMap(),
     val totalBookCount: Int = 0,
+    val novelCount: Int = 0,
+    val comicCount: Int = 0,
     val sortMode: BookshelfSortMode = BookshelfSortMode.RECENTLY_READ,
     val layoutMode: BookshelfLayoutMode = BookshelfLayoutMode.GRID,
     val searchQuery: String = "",
@@ -83,6 +87,7 @@ class BookshelfViewModel(
     private val sampleBooksImporter: SampleBooksImporter,
 ) : ViewModel() {
 
+    private val activeTabFlow = MutableStateFlow(BookshelfTab.NOVEL)
     private val sortModeFlow = MutableStateFlow(BookshelfSortMode.RECENTLY_READ)
     private val searchQueryFlow = MutableStateFlow("")
     private val isSearchActiveFlow = MutableStateFlow(false)
@@ -96,6 +101,7 @@ class BookshelfViewModel(
         bookRepository.observeBooks(),
         bookRepository.observeCollections(),
         preferencesStore.settings,
+        activeTabFlow,
         sortModeFlow,
         searchQueryFlow,
         isSearchActiveFlow,
@@ -107,12 +113,13 @@ class BookshelfViewModel(
         @Suppress("UNCHECKED_CAST")
         val collections = values[1] as List<BookCollection>
         val settings = values[2] as ReaderSettings
-        val sortMode = values[3] as BookshelfSortMode
-        val query = values[4] as String
-        val isSearchActive = values[5] as Boolean
-        val activeCollectionId = values[6] as String?
+        val activeTab = values[3] as BookshelfTab
+        val sortMode = values[4] as BookshelfSortMode
+        val query = values[5] as String
+        val isSearchActive = values[6] as Boolean
+        val activeCollectionId = values[7] as String?
         @Suppress("UNCHECKED_CAST")
-        val importingPair = values[7] as Pair<Boolean, String>
+        val importingPair = values[8] as Pair<Boolean, String>
 
         buildBookshelfUiState(
             allBooks = allBooks,
@@ -125,6 +132,7 @@ class BookshelfViewModel(
             isImporting = importingPair.first,
             importingMessage = importingPair.second,
             chineseConverter = chineseConverter,
+            activeTab = activeTab,
         )
     }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
@@ -134,6 +142,14 @@ class BookshelfViewModel(
             settings = preferencesStore.currentSettings,
         ),
     )
+
+    fun selectTab(tab: BookshelfTab) {
+        if (activeTabFlow.value == tab) return
+        activeTabFlow.value = tab
+        activeCollectionIdFlow.value = null
+        isSearchActiveFlow.value = false
+        searchQueryFlow.value = ""
+    }
 
     fun toggleSearchActive(active: Boolean) {
         isSearchActiveFlow.value = active
@@ -182,9 +198,10 @@ class BookshelfViewModel(
             _events.tryEmit("书集名称不能为空")
             return
         }
+        val shelfType = activeTabFlow.value.name
         viewModelScope.launch {
             runCatching {
-                val created = bookRepository.createCollection(trimmed)
+                val created = bookRepository.createCollection(trimmed, shelfType)
                 if (initialBookId != null) {
                     bookRepository.moveBookToCollection(initialBookId, created.id)
                 }
@@ -273,13 +290,35 @@ class BookshelfViewModel(
     fun importBookUri(uri: Uri) {
         if (importingStateFlow.value.first) return
         viewModelScope.launch {
-            importingStateFlow.value = true to "正在解析并导入电子书…"
+            importingStateFlow.value = true to "正在解析并导入…"
             runCatching {
                 bookRepository.importBook(uri)
             }.onSuccess { imported ->
-                _events.tryEmit("已导入《${imported.title}》（共 ${imported.totalChapters} 章）")
+                if (imported.isComic) {
+                    activeTabFlow.value = BookshelfTab.COMIC
+                    _events.tryEmit("已导入漫画《${imported.title}》（共 ${imported.totalChapters} 页）")
+                } else {
+                    activeTabFlow.value = BookshelfTab.NOVEL
+                    _events.tryEmit("已导入《${imported.title}》（共 ${imported.totalChapters} 章）")
+                }
             }.onFailure { error ->
                 _events.tryEmit("导入失败：${error.message ?: "无法解析该文件"}")
+            }
+            importingStateFlow.value = false to ""
+        }
+    }
+
+    fun importComicFolderUri(treeUri: Uri) {
+        if (importingStateFlow.value.first) return
+        viewModelScope.launch {
+            importingStateFlow.value = true to "正在扫描本地漫画文件夹…"
+            runCatching {
+                bookRepository.importComicFolder(treeUri)
+            }.onSuccess { imported ->
+                activeTabFlow.value = BookshelfTab.COMIC
+                _events.tryEmit("已导入图集《${imported.title}》（共 ${imported.totalChapters} 页）")
+            }.onFailure { error ->
+                _events.tryEmit("导入文件夹失败：${error.message ?: "无法读取所选目录"}")
             }
             importingStateFlow.value = false to ""
         }
@@ -343,16 +382,31 @@ class BookshelfViewModel(
             isImporting: Boolean,
             importingMessage: String,
             chineseConverter: ChineseConverter,
+            activeTab: BookshelfTab = BookshelfTab.NOVEL,
         ): BookshelfUiState {
+            val novelCount = allBooks.count { !it.isComic }
+            val comicCount = allBooks.size - novelCount
+
+            val tabBooks = allBooks.filter { book ->
+                if (activeTab == BookshelfTab.COMIC) book.isComic else !book.isComic
+            }
+            val tabCollections = collections.filter { col ->
+                col.shelfType == activeTab.name
+            }
+
             val sortedBooks = when (sortMode) {
-                BookshelfSortMode.RECENTLY_READ -> allBooks.sortedByDescending { book ->
+                BookshelfSortMode.RECENTLY_READ -> tabBooks.sortedByDescending { book ->
                     if (book.lastReadTime > 0L) book.lastReadTime else book.addedTime
                 }
-                BookshelfSortMode.RECENTLY_ADDED -> allBooks.sortedByDescending { it.addedTime }
+                BookshelfSortMode.RECENTLY_ADDED -> tabBooks.sortedByDescending { it.addedTime }
             }
 
             val allBookItems = sortedBooks.map { book ->
-                val effectiveSimplified = book.convertToSimplifiedOverride ?: settings.convertToSimplified
+                val effectiveSimplified = if (book.isComic) {
+                    false
+                } else {
+                    book.convertToSimplifiedOverride ?: settings.convertToSimplified
+                }
                 val displayTitle = if (effectiveSimplified) {
                     chineseConverter.toSimplified(book.title)
                 } else {
@@ -371,7 +425,7 @@ class BookshelfViewModel(
                 )
             }
 
-            val validCollectionIds = collections.mapTo(HashSet()) { it.id }
+            val validCollectionIds = tabCollections.mapTo(HashSet()) { it.id }
             val booksByCollection = allBookItems
                 .filter { item ->
                     val colId = item.book.collectionId
@@ -384,8 +438,8 @@ class BookshelfViewModel(
                 colId == null || colId !in validCollectionIds
             }
 
-            val collectionDisplayNames = collections.associate { col ->
-                val displayName = if (settings.convertToSimplified) {
+            val collectionDisplayNames = tabCollections.associate { col ->
+                val displayName = if (activeTab == BookshelfTab.NOVEL && settings.convertToSimplified) {
                     chineseConverter.toSimplified(col.name)
                 } else {
                     col.name
@@ -393,11 +447,11 @@ class BookshelfViewModel(
                 col.id to displayName
             }
 
-            val collectionBookCounts = collections.associate { col ->
+            val collectionBookCounts = tabCollections.associate { col ->
                 col.id to booksByCollection[col.id].orEmpty().size
             }
 
-            val collectionEntries = collections.map { col ->
+            val collectionEntries = tabCollections.map { col ->
                 val colBooks = booksByCollection[col.id].orEmpty()
                 val latestActivityTime = maxOf(
                     col.updatedAt,
@@ -448,7 +502,7 @@ class BookshelfViewModel(
             }
 
             val activeCollection = activeCollectionId?.let { id ->
-                collections.firstOrNull { it.id == id }
+                tabCollections.firstOrNull { it.id == id }
             }
             val activeCollectionDisplayName = activeCollection?.let {
                 collectionDisplayNames[it.id] ?: it.name
@@ -458,16 +512,19 @@ class BookshelfViewModel(
             }.orEmpty()
 
             return BookshelfUiState(
+                activeTab = activeTab,
                 shelfEntries = shelfEntries,
                 searchResults = searchResults,
                 activeCollection = activeCollection,
                 activeCollectionDisplayName = activeCollectionDisplayName,
                 activeCollectionBooks = activeCollectionBooks,
                 ungroupedBooks = ungroupedBooks,
-                collections = collections,
+                collections = tabCollections,
                 collectionDisplayNames = collectionDisplayNames,
                 collectionBookCounts = collectionBookCounts,
-                totalBookCount = allBooks.size,
+                totalBookCount = tabBooks.size,
+                novelCount = novelCount,
+                comicCount = comicCount,
                 sortMode = sortMode,
                 layoutMode = settings.bookshelfLayoutMode,
                 searchQuery = query,

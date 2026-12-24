@@ -22,11 +22,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderDelete
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -128,9 +128,10 @@ internal fun BookGridTile(
     val progressFraction = computeBookProgress(book)
     val isFinished = progressFraction >= 0.995f
     val statusText = when {
-        book.totalChapters <= 0 -> "暂无章节"
-        progressFraction <= 0f -> "未读"
+        book.totalChapters <= 0 -> if (book.isComic) "暂无页面" else "暂无章节"
+        progressFraction <= 0f -> if (book.isComic) "未读 · ${book.totalChapters}页" else "未读"
         isFinished -> "读完"
+        book.isComic -> "第${book.currentChapterIndex + 1}/${book.totalChapters}页"
         else -> "已读 ${(progressFraction * 100f).toInt().coerceIn(1, 99)}%"
     }
     val shape = RoundedCornerShape(8.dp)
@@ -190,14 +191,14 @@ internal fun BookGridTile(
                     shape = RoundedCornerShape(4.dp),
                 ) {
                     Text(
-                        text = if (book.format == BookFormat.EPUB) "EPUB" else "TXT",
+                        text = book.format.badgeLabel,
                         color = Color.White,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                     )
                 }
-                if (item.effectiveSimplified) {
+                if (!book.isComic && item.effectiveSimplified) {
                     Surface(
                         color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.88f),
                         shape = RoundedCornerShape(4.dp),
@@ -321,16 +322,17 @@ internal fun BookshelfBookCard(
 
     val progressFraction = computeBookProgress(book)
     val progressPercent = (progressFraction * 100f).toInt().coerceIn(0, 100)
+    val unitLabel = if (book.isComic) "页" else "章"
     val progressLabel = when {
-        book.totalChapters <= 0 -> "暂无章节"
-        progressFraction <= 0f -> "未读 · 共 ${book.totalChapters} 章"
-        progressFraction >= 0.995f -> "已读完 · 共 ${book.totalChapters} 章"
-        else -> "第 ${book.currentChapterIndex + 1}/${book.totalChapters} 章 · $progressPercent%"
+        book.totalChapters <= 0 -> if (book.isComic) "暂无页面" else "暂无章节"
+        progressFraction <= 0f -> "未读 · 共 ${book.totalChapters} $unitLabel"
+        progressFraction >= 0.995f -> "已读完 · 共 ${book.totalChapters} $unitLabel"
+        else -> "第 ${book.currentChapterIndex + 1}/${book.totalChapters} $unitLabel · $progressPercent%"
     }
 
     val formatBadge = when (book.format) {
-        BookFormat.EPUB -> "EPUB"
         BookFormat.TXT -> "TXT · ${book.detectedCharset}"
+        else -> book.format.badgeLabel
     }
 
     Card(
@@ -427,7 +429,11 @@ internal fun BookshelfBookCard(
                         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     MetadataBadge(
-                        text = formatWordCount(book.totalCharCount),
+                        text = if (book.isComic) {
+                            formatFileSize(book.totalCharCount)
+                        } else {
+                            formatWordCount(book.totalCharCount)
+                        },
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -721,7 +727,11 @@ private fun BookCoverThumbnail(
             coverPath = coverPath,
             modifier = Modifier.fillMaxSize(),
             compact = false,
-            formatBadgeInside = if (format == BookFormat.EPUB) "E" else "文",
+            formatBadgeInside = when {
+                format == BookFormat.EPUB -> "E"
+                format.isComic -> "漫"
+                else -> "文"
+            },
         )
     }
 }
@@ -784,7 +794,9 @@ private fun BookCoverArtwork(
 
                 if (!compact) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = if (formatBadgeInside == null) 18.dp else 0.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.Bottom,
                     ) {
@@ -837,7 +849,7 @@ private fun BookCardOverflowMenu(
         )
         DropdownMenuItem(
             text = { Text(if (inCollection) "更换或移出书集" else "移入书集") },
-            leadingIcon = { Icon(Icons.Rounded.DriveFileMove, contentDescription = null) },
+            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null) },
             onClick = onMoveToCollection,
         )
         HorizontalDivider()
@@ -935,5 +947,15 @@ internal fun formatWordCount(charCount: Long): String {
         charCount <= 0L -> "0字"
         charCount >= 10_000L -> String.format(Locale.CHINA, "%.1f万字", charCount / 10_000.0)
         else -> "${charCount}字"
+    }
+}
+
+internal fun formatFileSize(bytes: Long): String {
+    return when {
+        bytes <= 0L -> "本地图集"
+        bytes >= 1024L * 1024L * 1024L -> String.format(Locale.CHINA, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        bytes >= 1024L * 1024L -> String.format(Locale.CHINA, "%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.CHINA, "%.0f KB", bytes / 1024.0)
+        else -> "${bytes} B"
     }
 }

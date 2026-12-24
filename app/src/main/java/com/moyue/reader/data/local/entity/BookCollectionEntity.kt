@@ -13,4 +13,6 @@ data class BookCollectionEntity(
     val createdAt: Long,
     @ColumnInfo(name = "updated_at")
     val updatedAt: Long,
+    @ColumnInfo(name = "shelf_type")
+    val shelfType: String = "NOVEL",
 )

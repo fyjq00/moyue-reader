@@ -5,4 +5,5 @@ data class BookCollection(
     val name: String,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
+    val shelfType: String = BookshelfTab.NOVEL.name,
 )

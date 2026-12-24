@@ -31,6 +31,8 @@ fun BookEntity.toDomain(): Book = Book(
     convertToSimplifiedOverride = convertToSimplifiedOverride,
     customChapterRegex = customChapterRegex,
     collectionId = collectionId,
+    sourceUri = sourceUri,
+    comicReadingMode = comicReadingMode,
 )
 
 fun Book.toEntity(): BookEntity = BookEntity(
@@ -51,6 +53,8 @@ fun Book.toEntity(): BookEntity = BookEntity(
     convertToSimplifiedOverride = convertToSimplifiedOverride,
     customChapterRegex = customChapterRegex,
     collectionId = collectionId,
+    sourceUri = sourceUri,
+    comicReadingMode = comicReadingMode,
 )
 
 fun ChapterEntity.toDomain(): Chapter = Chapter(
@@ -146,6 +150,7 @@ fun BookCollectionEntity.toDomain(): BookCollection = BookCollection(
     name = name,
     createdAt = createdAt,
     updatedAt = updatedAt,
+    shelfType = shelfType,
 )
 
 fun BookCollection.toEntity(): BookCollectionEntity = BookCollectionEntity(
@@ -153,4 +158,5 @@ fun BookCollection.toEntity(): BookCollectionEntity = BookCollectionEntity(
     name = name,
     createdAt = createdAt,
     updatedAt = updatedAt,
+    shelfType = shelfType,
 )

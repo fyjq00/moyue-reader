@@ -18,4 +18,8 @@ data class Book(
     val convertToSimplifiedOverride: Boolean? = null,
     val customChapterRegex: String? = null,
     val collectionId: String? = null,
-)
+    val sourceUri: String? = null,
+    val comicReadingMode: String? = null,
+) {
+    val isComic: Boolean get() = format.isComic
+}

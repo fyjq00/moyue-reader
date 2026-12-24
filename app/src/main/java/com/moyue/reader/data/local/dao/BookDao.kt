@@ -38,6 +38,12 @@ interface BookDao {
         override: Boolean?,
     )
 
+    @Query("UPDATE books SET comic_reading_mode = :mode WHERE id = :bookId")
+    suspend fun updateComicReadingMode(
+        bookId: String,
+        mode: String?,
+    )
+
     @Query(
         "UPDATE books SET totalChapters = :totalChapters, totalCharCount = :totalCharCount, customChapterRegex = :customChapterRegex WHERE id = :bookId",
     )
