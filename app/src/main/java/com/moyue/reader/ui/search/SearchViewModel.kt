@@ -29,6 +29,7 @@ data class SearchUiState(
     val searchHistory: List<SearchHistory> = emptyList(),
     val hasSearched: Boolean = false,
     val convertOutputToSimplified: Boolean = false,
+    val searchGeneration: Long = 0L,
 )
 
 class SearchViewModel(
@@ -166,6 +167,7 @@ class SearchViewModel(
                 it.copy(
                     hasSearched = true,
                     searchState = SearchState(isSearching = true),
+                    searchGeneration = it.searchGeneration + 1L,
                 )
             }
 

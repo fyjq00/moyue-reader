@@ -166,7 +166,7 @@ class DefaultBookSearchEngineTest {
     }
 
     @Test
-    fun mostRecent_midBook_prioritizesNearestBeforeCurrentThenUpcomingAscending() = runTest {
+    fun mostRecent_midBook_keepsStrictBookOrderWithBoundaryAtCurrentProgress() = runTest {
         val (contentFile, chapters) = buildSixChapterBook()
         val query = SearchQuery(
             bookId = "book-1",
@@ -185,34 +185,45 @@ class DefaultBookSearchEngineTest {
         assertEquals(7, finalState.beforeCurrentCount)
         assertEquals(4, finalState.afterCurrentCount)
 
-        // Exact order:
-        // Phase 1: ch3 (25, 5), ch2 (descending), ch1 (descending), ch0 (descending)
-        // Phase 2: ch3 (45), ch4 (ascending), ch5 (ascending)
-        assertEquals(listOf(3, 3, 2, 2, 1, 0, 0, 3, 4, 5, 5), finalState.matches.map { it.chapterIndex })
+        // Strict ascending book forward order: earlier before, later after (NOT near-to-far descending).
+        assertEquals(listOf(0, 0, 1, 2, 2, 3, 3, 3, 4, 5, 5), finalState.matches.map { it.chapterIndex })
+        for (i in 1 until finalState.matches.size) {
+            assertTrue(finalState.matches[i].globalCharOffset > finalState.matches[i - 1].globalCharOffset)
+        }
 
-        // First match is literally the most recent occurrence at/before offset 25 in Chapter 3!
-        assertEquals(3, finalState.matches[0].chapterIndex)
-        assertEquals(25, finalState.matches[0].charOffsetInChapter)
-        assertEquals(3, finalState.matches[1].chapterIndex)
-        assertEquals(5, finalState.matches[1].charOffsetInChapter)
+        // The boundary item (index beforeCurrentCount - 1) is the exact most recent match at/before (3, 25).
+        val nearestBefore = finalState.matches[finalState.beforeCurrentCount - 1]
+        assertEquals(3, nearestBefore.chapterIndex)
+        assertEquals(25, nearestBefore.charOffsetInChapter)
+        assertTrue(nearestBefore.isBeforeOrAtCurrent)
 
-        // Chapter 2 occurrences must be descending
-        val ch2Offsets = finalState.matches.filter { it.chapterIndex == 2 }.map { it.charOffsetInChapter }
-        assertTrue(ch2Offsets[0] > ch2Offsets[1])
+        // Immediately after the boundary is the nearest upcoming match at (3, 45).
+        val nearestAfter = finalState.matches[finalState.beforeCurrentCount]
+        assertEquals(3, nearestAfter.chapterIndex)
+        assertEquals(45, nearestAfter.charOffsetInChapter)
+        assertFalse(nearestAfter.isBeforeOrAtCurrent)
 
-        // Chapter 0 occurrences must be descending
-        val ch0Offsets = finalState.matches.filter { it.chapterIndex == 0 }.map { it.charOffsetInChapter }
-        assertTrue(ch0Offsets[0] > ch0Offsets[1])
-
-        // Upcoming chapter 3 occurrence (45) comes before ch4, then ch5 ascending
-        assertEquals(3, finalState.matches[7].chapterIndex)
-        assertEquals(45, finalState.matches[7].charOffsetInChapter)
-        val ch5Offsets = finalState.matches.filter { it.chapterIndex == 5 }.map { it.charOffsetInChapter }
-        assertTrue(ch5Offsets[0] < ch5Offsets[1])
+        // Balanced truncation around current reading position when maxResults < totalMatches (e.g. maxResults = 5):
+        // Keeps 3 nearest before (ch2 second, ch3@5, ch3@25) + 2 nearest after (ch3@45, ch4) in strict book order.
+        val truncatedState = engine.search(
+            contentFile,
+            chapters,
+            query.copy(maxResults = 5),
+        ).toList().last()
+        assertTrue(truncatedState.truncated)
+        assertEquals(5, truncatedState.matches.size)
+        assertEquals(3, truncatedState.beforeCurrentCount)
+        assertEquals(2, truncatedState.afterCurrentCount)
+        assertEquals(listOf(2, 3, 3, 3, 4), truncatedState.matches.map { it.chapterIndex })
+        assertEquals(25, truncatedState.matches[2].charOffsetInChapter)
+        assertEquals(45, truncatedState.matches[3].charOffsetInChapter)
+        for (i in 1 until truncatedState.matches.size) {
+            assertTrue(truncatedState.matches[i].globalCharOffset > truncatedState.matches[i - 1].globalCharOffset)
+        }
     }
 
     @Test
-    fun mostRecent_excludeAfterCurrent_returnsZeroSpoilers() = runTest {
+    fun mostRecent_excludeAfterCurrent_returnsZeroSpoilersInBookOrder() = runTest {
         val (contentFile, chapters) = buildSixChapterBook()
         val query = SearchQuery(
             bookId = "book-1",
@@ -230,12 +241,12 @@ class DefaultBookSearchEngineTest {
         assertEquals(7, finalState.beforeCurrentCount)
         assertEquals(0, finalState.afterCurrentCount)
         assertTrue(finalState.matches.all { it.isBeforeOrAtCurrent })
-        assertEquals(listOf(3, 3, 2, 2, 1, 0, 0), finalState.matches.map { it.chapterIndex })
-        assertEquals(listOf(25, 5), finalState.matches.take(2).map { it.charOffsetInChapter })
+        assertEquals(listOf(0, 0, 1, 2, 2, 3, 3), finalState.matches.map { it.chapterIndex })
+        assertEquals(listOf(5, 25), finalState.matches.takeLast(2).map { it.charOffsetInChapter })
     }
 
     @Test
-    fun mostRecent_atBookStartZeroZero_scansBackwardFromLastChapter() = runTest {
+    fun mostRecent_atBookStartZeroZero_keepsBookOrderAndLatestMatchesOnTruncation() = runTest {
         val (contentFile, chapters) = buildSixChapterBook()
         val query = SearchQuery(
             bookId = "book-1",
@@ -252,13 +263,18 @@ class DefaultBookSearchEngineTest {
         assertEquals(11, finalState.matches.size)
         assertEquals(0, finalState.beforeCurrentCount)
         assertEquals(11, finalState.afterCurrentCount)
-        assertEquals(listOf(5, 5, 4, 3, 3, 3, 2, 2, 1, 0, 0), finalState.matches.map { it.chapterIndex })
-
-        // Within chapter 3, offsets must be descending: 45, 25, 5
+        assertEquals(listOf(0, 0, 1, 2, 2, 3, 3, 3, 4, 5, 5), finalState.matches.map { it.chapterIndex })
         assertEquals(
-            listOf(45, 25, 5),
+            listOf(5, 25, 45),
             finalState.matches.filter { it.chapterIndex == 3 }.map { it.charOffsetInChapter },
         )
+
+        // When truncated at (0, 0), keeps the latest 4 matches in strict book forward order: ch3@45, ch4, ch5@first, ch5@second
+        val truncatedState = engine.search(contentFile, chapters, query.copy(maxResults = 4)).toList().last()
+        assertTrue(truncatedState.truncated)
+        assertEquals(4, truncatedState.matches.size)
+        assertEquals(listOf(3, 4, 5, 5), truncatedState.matches.map { it.chapterIndex })
+        assertEquals(45, truncatedState.matches.first().charOffsetInChapter)
     }
 
     @Test
@@ -546,22 +562,17 @@ class DefaultBookSearchEngineTest {
         // After: ch30 last 2 matches + ch31 (2) = 4
         assertEquals(4, recentState.afterCurrentCount)
 
-        // Phase 1 must be strictly descending by globalCharOffset
-        val phase1 = recentState.matches.take(62)
-        for (i in 1 until phase1.size) {
+        // All matches (before and after current position) must be in strict ascending book forward order
+        for (i in 1 until recentState.matches.size) {
             assertTrue(
-                "Expected strictly descending Phase 1 at index $i",
-                phase1[i].globalCharOffset < phase1[i - 1].globalCharOffset,
+                "Expected strictly ascending book order at index $i",
+                recentState.matches[i].globalCharOffset > recentState.matches[i - 1].globalCharOffset,
             )
         }
-        // Phase 2 must be strictly ascending by globalCharOffset
-        val phase2 = recentState.matches.drop(62)
-        for (i in 1 until phase2.size) {
-            assertTrue(
-                "Expected strictly ascending Phase 2 at index $i",
-                phase2[i].globalCharOffset > phase2[i - 1].globalCharOffset,
-            )
-        }
+        assertTrue(recentState.matches.take(62).all { it.isBeforeOrAtCurrent })
+        assertTrue(recentState.matches.drop(62).all { !it.isBeforeOrAtCurrent })
+        assertEquals(30, recentState.matches[61].chapterIndex)
+        assertEquals(30, recentState.matches[62].chapterIndex)
         // Traditional display snippets preserved when convertOutputToSimplified = false
         for (m in recentState.matches) {
             assertEquals(

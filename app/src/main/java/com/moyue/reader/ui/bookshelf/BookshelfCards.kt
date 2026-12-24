@@ -314,7 +314,6 @@ internal fun BookshelfBookCard(
     collectionTag: String? = null,
     onOpen: () -> Unit,
     onMoveToCollection: () -> Unit,
-    onSetSimplifiedOverride: (Boolean?) -> Unit,
     onRequestDelete: () -> Unit,
 ) {
     val book = item.book
@@ -393,7 +392,6 @@ internal fun BookshelfBookCard(
                         BookCardOverflowMenu(
                             expanded = menuExpanded,
                             inCollection = book.collectionId != null,
-                            overrideValue = book.convertToSimplifiedOverride,
                             onDismiss = { menuExpanded = false },
                             onOpen = {
                                 menuExpanded = false
@@ -402,10 +400,6 @@ internal fun BookshelfBookCard(
                             onMoveToCollection = {
                                 menuExpanded = false
                                 onMoveToCollection()
-                            },
-                            onSelectOverride = { override ->
-                                menuExpanded = false
-                                onSetSimplifiedOverride(override)
                             },
                             onDelete = {
                                 menuExpanded = false
@@ -827,11 +821,9 @@ private fun BookCoverArtwork(
 private fun BookCardOverflowMenu(
     expanded: Boolean,
     inCollection: Boolean,
-    overrideValue: Boolean?,
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onMoveToCollection: () -> Unit,
-    onSelectOverride: (Boolean?) -> Unit,
     onDelete: () -> Unit,
 ) {
     DropdownMenu(
@@ -847,28 +839,6 @@ private fun BookCardOverflowMenu(
             text = { Text(if (inCollection) "更换或移出书集" else "移入书集") },
             leadingIcon = { Icon(Icons.Rounded.DriveFileMove, contentDescription = null) },
             onClick = onMoveToCollection,
-        )
-        HorizontalDivider()
-        DropdownMenuItem(
-            text = { Text("繁转简：跟随全局") },
-            trailingIcon = {
-                if (overrideValue == null) Icon(Icons.Rounded.Check, contentDescription = null)
-            },
-            onClick = { onSelectOverride(null) },
-        )
-        DropdownMenuItem(
-            text = { Text("繁转简：强制开启") },
-            trailingIcon = {
-                if (overrideValue == true) Icon(Icons.Rounded.Check, contentDescription = null)
-            },
-            onClick = { onSelectOverride(true) },
-        )
-        DropdownMenuItem(
-            text = { Text("繁转简：强制关闭") },
-            trailingIcon = {
-                if (overrideValue == false) Icon(Icons.Rounded.Check, contentDescription = null)
-            },
-            onClick = { onSelectOverride(false) },
         )
         HorizontalDivider()
         DropdownMenuItem(

@@ -96,7 +96,6 @@ fun BookshelfScreen(
 
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showCollectionOverflowMenu by remember { mutableStateOf(false) }
-    var showGlobalChineseDialog by remember { mutableStateOf(false) }
 
     var bookPendingDeletion by remember { mutableStateOf<Book?>(null) }
     var bookForActionSheet by remember { mutableStateOf<BookshelfBookItem?>(null) }
@@ -390,16 +389,6 @@ fun BookshelfScreen(
                                             viewModel.importSampleBooks()
                                         },
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("全部繁转简设置") },
-                                        leadingIcon = {
-                                            Icon(Icons.Rounded.Translate, contentDescription = null)
-                                        },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            showGlobalChineseDialog = true
-                                        },
-                                    )
                                 }
                             }
                         },
@@ -435,14 +424,10 @@ fun BookshelfScreen(
                             books = uiState.searchResults,
                             isGridMode = isGridMode,
                             summaryLabel = "共找到 ${uiState.searchResults.size} 本匹配书籍",
-                            isSimplifiedEnabled = uiState.settings.convertToSimplified,
                             collectionDisplayNames = uiState.collectionDisplayNames,
                             onOpenBook = onOpenBook,
                             onBookLongPress = { bookForActionSheet = it },
                             onMoveToCollection = { bookForMoveToCollection = it },
-                            onSetSimplifiedOverride = { bookId, override ->
-                                viewModel.setBookSimplifiedOverride(bookId, override)
-                            },
                             onRequestDelete = { bookPendingDeletion = it },
                         )
                     }
@@ -459,14 +444,10 @@ fun BookshelfScreen(
                             books = uiState.activeCollectionBooks,
                             isGridMode = isGridMode,
                             summaryLabel = "${uiState.sortMode.label} · ${uiState.activeCollectionBooks.size} 本书籍",
-                            isSimplifiedEnabled = uiState.settings.convertToSimplified,
                             collectionDisplayNames = emptyMap(),
                             onOpenBook = onOpenBook,
                             onBookLongPress = { bookForActionSheet = it },
                             onMoveToCollection = { bookForMoveToCollection = it },
-                            onSetSimplifiedOverride = { bookId, override ->
-                                viewModel.setBookSimplifiedOverride(bookId, override)
-                            },
                             onRequestDelete = { bookPendingDeletion = it },
                         )
                     }
@@ -485,13 +466,9 @@ fun BookshelfScreen(
                         totalBookCount = uiState.totalBookCount,
                         sortMode = uiState.sortMode,
                         isGridMode = isGridMode,
-                        isSimplifiedEnabled = uiState.settings.convertToSimplified,
                         onOpenBook = onOpenBook,
                         onBookLongPress = { bookForActionSheet = it },
                         onMoveToCollection = { bookForMoveToCollection = it },
-                        onSetSimplifiedOverride = { bookId, override ->
-                            viewModel.setBookSimplifiedOverride(bookId, override)
-                        },
                         onRequestDeleteBook = { bookPendingDeletion = it },
                         onOpenCollection = { viewModel.openCollection(it.id) },
                         onCollectionLongPress = { collectionForActionSheet = it },
@@ -529,24 +506,12 @@ fun BookshelfScreen(
         }
     }
 
-    if (showGlobalChineseDialog) {
-        GlobalChineseSettingsDialog(
-            settings = uiState.settings,
-            onToggleConvertToSimplified = viewModel::setGlobalConvertToSimplified,
-            onToggleCrossScriptSearch = viewModel::setGlobalCrossScriptSearch,
-            onDismiss = { showGlobalChineseDialog = false },
-        )
-    }
-
     bookForActionSheet?.let { targetItem ->
         BookActionsBottomSheet(
             item = targetItem,
             onDismiss = { bookForActionSheet = null },
             onOpen = { onOpenBook(targetItem.book) },
             onMoveToCollection = { bookForMoveToCollection = targetItem },
-            onSetSimplifiedOverride = { override ->
-                viewModel.setBookSimplifiedOverride(targetItem.book.id, override)
-            },
             onRequestDelete = { bookPendingDeletion = targetItem.book },
         )
     }
@@ -670,11 +635,9 @@ private fun MainShelfContent(
     totalBookCount: Int,
     sortMode: BookshelfSortMode,
     isGridMode: Boolean,
-    isSimplifiedEnabled: Boolean,
     onOpenBook: (Book) -> Unit,
     onBookLongPress: (BookshelfBookItem) -> Unit,
     onMoveToCollection: (BookshelfBookItem) -> Unit,
-    onSetSimplifiedOverride: (String, Boolean?) -> Unit,
     onRequestDeleteBook: (Book) -> Unit,
     onOpenCollection: (BookCollection) -> Unit,
     onCollectionLongPress: (BookshelfEntry.CollectionFolder) -> Unit,
@@ -696,10 +659,7 @@ private fun MainShelfContent(
                 key = "shelf_summary",
                 span = { GridItemSpan(maxLineSpan) },
             ) {
-                ShelfSummaryHeader(
-                    summaryText = summaryText,
-                    isSimplifiedEnabled = isSimplifiedEnabled,
-                )
+                ShelfSummaryHeader(summaryText = summaryText)
             }
 
             items(
@@ -731,10 +691,7 @@ private fun MainShelfContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "shelf_summary") {
-                ShelfSummaryHeader(
-                    summaryText = summaryText,
-                    isSimplifiedEnabled = isSimplifiedEnabled,
-                )
+                ShelfSummaryHeader(summaryText = summaryText)
             }
 
             items(
@@ -756,9 +713,6 @@ private fun MainShelfContent(
                             item = entry.item,
                             onOpen = { onOpenBook(entry.item.book) },
                             onMoveToCollection = { onMoveToCollection(entry.item) },
-                            onSetSimplifiedOverride = { override ->
-                                onSetSimplifiedOverride(entry.item.book.id, override)
-                            },
                             onRequestDelete = { onRequestDeleteBook(entry.item.book) },
                         )
                     }
@@ -773,12 +727,10 @@ private fun BooksFlatContent(
     books: List<BookshelfBookItem>,
     isGridMode: Boolean,
     summaryLabel: String,
-    isSimplifiedEnabled: Boolean,
     collectionDisplayNames: Map<String, String>,
     onOpenBook: (Book) -> Unit,
     onBookLongPress: (BookshelfBookItem) -> Unit,
     onMoveToCollection: (BookshelfBookItem) -> Unit,
-    onSetSimplifiedOverride: (String, Boolean?) -> Unit,
     onRequestDelete: (Book) -> Unit,
 ) {
     if (isGridMode) {
@@ -793,10 +745,7 @@ private fun BooksFlatContent(
                 key = "flat_summary",
                 span = { GridItemSpan(maxLineSpan) },
             ) {
-                ShelfSummaryHeader(
-                    summaryText = summaryLabel,
-                    isSimplifiedEnabled = isSimplifiedEnabled,
-                )
+                ShelfSummaryHeader(summaryText = summaryLabel)
             }
 
             items(
@@ -819,10 +768,7 @@ private fun BooksFlatContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "flat_summary") {
-                ShelfSummaryHeader(
-                    summaryText = summaryLabel,
-                    isSimplifiedEnabled = isSimplifiedEnabled,
-                )
+                ShelfSummaryHeader(summaryText = summaryLabel)
             }
 
             items(
@@ -835,9 +781,6 @@ private fun BooksFlatContent(
                     collectionTag = tag,
                     onOpen = { onOpenBook(item.book) },
                     onMoveToCollection = { onMoveToCollection(item) },
-                    onSetSimplifiedOverride = { override ->
-                        onSetSimplifiedOverride(item.book.id, override)
-                    },
                     onRequestDelete = { onRequestDelete(item.book) },
                 )
             }
@@ -848,7 +791,6 @@ private fun BooksFlatContent(
 @Composable
 private fun ShelfSummaryHeader(
     summaryText: String,
-    isSimplifiedEnabled: Boolean,
 ) {
     Row(
         modifier = Modifier
@@ -862,13 +804,6 @@ private fun ShelfSummaryHeader(
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (isSimplifiedEnabled) {
-            Text(
-                text = "全局繁转简已开启",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.secondary,
-            )
-        }
     }
 }
 

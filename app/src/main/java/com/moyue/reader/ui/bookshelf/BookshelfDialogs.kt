@@ -393,71 +393,6 @@ internal fun ConfirmDissolveCollectionDialog(
     )
 }
 
-@Composable
-internal fun GlobalChineseSettingsDialog(
-    settings: ReaderSettings,
-    onToggleConvertToSimplified: (Boolean) -> Unit,
-    onToggleCrossScriptSearch: (Boolean) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("全部繁转简设置") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "全局繁转简",
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        Text(
-                            text = "将繁体书籍正文、目录与书名实时转为简体中文",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = settings.convertToSimplified,
-                        onCheckedChange = onToggleConvertToSimplified,
-                    )
-                }
-                HorizontalDivider()
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "简繁通搜",
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        Text(
-                            text = "全文搜索时自动匹配简体与繁体用词",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = settings.crossScriptSearch,
-                        onCheckedChange = onToggleCrossScriptSearch,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("完成")
-            }
-        },
-    )
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun BookActionsBottomSheet(
@@ -465,11 +400,9 @@ internal fun BookActionsBottomSheet(
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onMoveToCollection: () -> Unit,
-    onSetSimplifiedOverride: (Boolean?) -> Unit,
     onRequestDelete: () -> Unit,
 ) {
     val book = item.book
-    var showChineseOptions by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -524,54 +457,6 @@ internal fun BookActionsBottomSheet(
                     onMoveToCollection()
                 },
             )
-            ListItem(
-                headlineContent = { Text("繁转简设置") },
-                supportingContent = {
-                    val label = when (book.convertToSimplifiedOverride) {
-                        null -> "当前：跟随全局"
-                        true -> "当前：强制开启"
-                        false -> "当前：强制关闭"
-                    }
-                    Text(label)
-                },
-                leadingContent = {
-                    Icon(Icons.Rounded.Translate, contentDescription = null)
-                },
-                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                modifier = Modifier.clickable { showChineseOptions = !showChineseOptions },
-            )
-            if (showChineseOptions) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 52.dp, end = 20.dp, bottom = 6.dp),
-                ) {
-                    SimplifiedOverrideRow(
-                        label = "跟随全局设置",
-                        selected = book.convertToSimplifiedOverride == null,
-                        onClick = {
-                            onSetSimplifiedOverride(null)
-                            onDismiss()
-                        },
-                    )
-                    SimplifiedOverrideRow(
-                        label = "强制开启繁转简",
-                        selected = book.convertToSimplifiedOverride == true,
-                        onClick = {
-                            onSetSimplifiedOverride(true)
-                            onDismiss()
-                        },
-                    )
-                    SimplifiedOverrideRow(
-                        label = "强制关闭繁转简",
-                        selected = book.convertToSimplifiedOverride == false,
-                        onClick = {
-                            onSetSimplifiedOverride(false)
-                            onDismiss()
-                        },
-                    )
-                }
-            }
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
             ListItem(
                 headlineContent = {
@@ -589,36 +474,6 @@ internal fun BookActionsBottomSheet(
                     onDismiss()
                     onRequestDelete()
                 },
-            )
-        }
-    }
-}
-
-@Composable
-private fun SimplifiedOverrideRow(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        if (selected) {
-            Icon(
-                imageVector = Icons.Rounded.Check,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp),
             )
         }
     }

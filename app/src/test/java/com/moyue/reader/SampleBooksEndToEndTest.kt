@@ -171,13 +171,13 @@ class SampleBooksEndToEndTest {
         assertTrue(beforeSection.all { it.isBeforeOrAtCurrent })
         assertTrue(afterSection.none { it.isBeforeOrAtCurrent })
 
-        // Verify descending order in beforeSection (nearest to current position first)
+        // Verify ascending book forward order in beforeSection (earliest at top, nearest at boundary)
         for (i in 1 until beforeSection.size) {
             val prev = beforeSection[i - 1]
             val curr = beforeSection[i]
             assertTrue(
-                prev.chapterIndex > curr.chapterIndex ||
-                    (prev.chapterIndex == curr.chapterIndex && prev.charOffsetInChapter > curr.charOffsetInChapter),
+                prev.chapterIndex < curr.chapterIndex ||
+                    (prev.chapterIndex == curr.chapterIndex && prev.charOffsetInChapter < curr.charOffsetInChapter),
             )
         }
 

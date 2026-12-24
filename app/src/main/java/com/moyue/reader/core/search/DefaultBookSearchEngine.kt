@@ -319,6 +319,73 @@ class DefaultBookSearchEngine(
             }
         }
 
+        suspend fun collectIntoListInBatches(
+            session: BookContentStore.ReadSession,
+            chaptersToScan: List<Chapter>,
+            reverseChapterMatches: Boolean,
+            target: ArrayList<SearchMatch>,
+            limit: Int,
+            hasWorkAfterList: Boolean,
+            onBatchProgress: suspend () -> Unit,
+        ): Boolean {
+            var hitCap = false
+            var cursor = 0
+            while (cursor < chaptersToScan.size && !hitCap) {
+                currentCoroutineContext().ensureActive()
+
+                val batch = ArrayList<LoadedChapter>(minOf(maxBatchChapters, chaptersToScan.size - cursor))
+                var batchChars = 0L
+                while (cursor < chaptersToScan.size && batch.size < maxBatchChapters) {
+                    val chapter = chaptersToScan[cursor]
+                    val estimatedChars = chapter.charCount.toLong().coerceAtLeast(1L)
+                    if (batch.isNotEmpty() && batchChars + estimatedChars > MAX_BATCH_CHARS) {
+                        break
+                    }
+                    val rawText = session.readChapter(chapter)
+                    batch.add(LoadedChapter(chapter, rawText))
+                    batchChars += rawText.length
+                    cursor++
+                    if (batchChars >= MAX_BATCH_CHARS) {
+                        break
+                    }
+                }
+
+                val batchResults = scanLoadedBatch(batch, batchChars)
+
+                for (i in batch.indices) {
+                    val rawMatches = batchResults[i]
+                    val orderedMatches = if (reverseChapterMatches) {
+                        rawMatches.asReversed()
+                    } else {
+                        rawMatches
+                    }
+
+                    scannedChapters++
+                    chaptersSinceLastEmit++
+
+                    val hasMoreWork = (i < batch.lastIndex) || (cursor < chaptersToScan.size) || hasWorkAfterList
+                    for (idx in orderedMatches.indices) {
+                        if (target.size >= limit) {
+                            hitCap = true
+                            break
+                        }
+                        target.add(orderedMatches[idx])
+                        if (target.size >= limit && (idx < orderedMatches.lastIndex || hasMoreWork)) {
+                            hitCap = true
+                            break
+                        }
+                    }
+                    if (hitCap) break
+                }
+
+                if (!hitCap && chaptersSinceLastEmit >= PROGRESS_EMIT_CHAPTER_INTERVAL) {
+                    chaptersSinceLastEmit = 0
+                    onBatchProgress()
+                }
+            }
+            return hitCap
+        }
+
         BookContentStore(contentFile).openReadSession().use { session ->
             when (query.sortMode) {
                 SearchSortMode.FIRST_OCCURRENCE -> {
@@ -339,16 +406,42 @@ class DefaultBookSearchEngine(
 
                 SearchSortMode.MOST_RECENT -> {
                     if (!hasReadingProgress) {
-                        // Case 2B: At book start (0, 0), scan from last chapter down to chapter 0 (descending offsets).
-                        scanChaptersInBatches(
+                        // Case 2B: At book start (0, 0), collect up to maxResults latest mentions
+                        // from the end of the book, then emit in strict ascending book forward order.
+                        val latestDescending = ArrayList<SearchMatch>()
+                        val hitCap = collectIntoListInBatches(
                             session = session,
                             chaptersToScan = orderedChapters.asReversed(),
                             reverseChapterMatches = true,
-                            filterBeforeOnly = false,
+                            target = latestDescending,
+                            limit = query.maxResults,
                             hasWorkAfterList = false,
+                            onBatchProgress = {
+                                emit(
+                                    SearchState(
+                                        matches = emptyList(),
+                                        scannedChapters = scannedChapters,
+                                        totalChapters = totalChapters,
+                                        isSearching = true,
+                                    ),
+                                )
+                            },
                         )
+                        truncated = hitCap
+                        for (i in latestDescending.lastIndex downTo 0) {
+                            val match = latestDescending[i]
+                            results.add(match)
+                            if (match.isBeforeOrAtCurrent) {
+                                beforeCurrentCount++
+                            } else {
+                                afterCurrentCount++
+                            }
+                        }
                     } else {
                         // Case 2A: Mid-book reading progress.
+                        // Collect nearest matches before/at and after the current reading position,
+                        // balancing the window around the current position if maxResults is exceeded,
+                        // and always emit in strict ascending book forward order (prior above, upcoming below).
                         val currentChapter = orderedChapters.firstOrNull { it.index == query.currentChapterIndex }
                         val priorChapters = orderedChapters
                             .filter { it.index < query.currentChapterIndex }
@@ -361,9 +454,13 @@ class DefaultBookSearchEngine(
                             emptyList()
                         }
 
+                        val beforeDescending = ArrayList<SearchMatch>()
+                        val afterAscending = ArrayList<SearchMatch>()
                         var currentAfterMatches: List<SearchMatch> = emptyList()
+                        var beforeHitCap = false
+                        var afterHitCap = false
 
-                        // Phase 1A: Current chapter matches at or before currentCharOffset (descending).
+                        // Phase 1A: Current chapter matches partitioned around currentCharOffset.
                         if (currentChapter != null) {
                             currentCoroutineContext().ensureActive()
                             val rawText = session.readChapter(currentChapter)
@@ -377,45 +474,124 @@ class DefaultBookSearchEngine(
                             scannedChapters++
                             chaptersSinceLastEmit++
 
-                            val hasMoreAfterCurrentBefore = priorChapters.isNotEmpty() ||
-                                (query.includeAfterCurrent && (currentAfterMatches.isNotEmpty() || upcomingChapters.isNotEmpty()))
-                            if (!appendMatches(beforeOrAt.asReversed(), hasMoreAfterCurrentBefore)) {
-                                maybeEmitProgress()
+                            val beforeRev = beforeOrAt.asReversed()
+                            val hasMoreBefore = priorChapters.isNotEmpty()
+                            for (idx in beforeRev.indices) {
+                                if (beforeDescending.size >= query.maxResults) {
+                                    beforeHitCap = true
+                                    break
+                                }
+                                beforeDescending.add(beforeRev[idx])
+                                if (beforeDescending.size >= query.maxResults && (idx < beforeRev.lastIndex || hasMoreBefore)) {
+                                    beforeHitCap = true
+                                    break
+                                }
                             }
                         }
 
-                        // Phase 1B: Prior chapters from currentChapterIndex - 1 down to 0 (descending offsets).
-                        if (!truncated && priorChapters.isNotEmpty()) {
-                            val hasUpcomingAfterPrior = query.includeAfterCurrent &&
-                                (currentAfterMatches.isNotEmpty() || upcomingChapters.isNotEmpty())
-                            scanChaptersInBatches(
+                        // Phase 1B: Prior chapters (scanning backward from currentChapter - 1 so truncation keeps nearest).
+                        if (!beforeHitCap && priorChapters.isNotEmpty()) {
+                            beforeHitCap = collectIntoListInBatches(
                                 session = session,
                                 chaptersToScan = priorChapters,
                                 reverseChapterMatches = true,
-                                filterBeforeOnly = false,
-                                hasWorkAfterList = hasUpcomingAfterPrior,
+                                target = beforeDescending,
+                                limit = query.maxResults,
+                                hasWorkAfterList = false,
+                                onBatchProgress = {
+                                    emit(
+                                        SearchState(
+                                            matches = emptyList(),
+                                            scannedChapters = scannedChapters,
+                                            totalChapters = totalChapters,
+                                            isSearching = true,
+                                        ),
+                                    )
+                                },
                             )
                         }
 
-                        // Phase 2: Upcoming mentions (only if includeAfterCurrent == true).
-                        if (!truncated && query.includeAfterCurrent) {
-                            if (currentAfterMatches.isNotEmpty()) {
-                                val hasMoreChapters = upcomingChapters.isNotEmpty()
-                                if (!appendMatches(currentAfterMatches, hasMoreChapters)) {
-                                    maybeEmitProgress()
+                        // Phase 2: Upcoming chapters (only if includeAfterCurrent == true).
+                        if (query.includeAfterCurrent) {
+                            val half = query.maxResults / 2
+                            val reservedBefore = minOf(beforeDescending.size, query.maxResults - half)
+                            val maxAfterNeeded = (query.maxResults - reservedBefore).coerceAtLeast(0)
+
+                            if (maxAfterNeeded == 0) {
+                                if (currentAfterMatches.isNotEmpty() || upcomingChapters.isNotEmpty()) {
+                                    afterHitCap = true
+                                }
+                            } else {
+                                val hasMoreUpcoming = upcomingChapters.isNotEmpty()
+                                for (idx in currentAfterMatches.indices) {
+                                    if (afterAscending.size >= maxAfterNeeded) {
+                                        afterHitCap = true
+                                        break
+                                    }
+                                    afterAscending.add(currentAfterMatches[idx])
+                                    if (afterAscending.size >= maxAfterNeeded && (idx < currentAfterMatches.lastIndex || hasMoreUpcoming)) {
+                                        afterHitCap = true
+                                        break
+                                    }
+                                }
+
+                                if (!afterHitCap && upcomingChapters.isNotEmpty()) {
+                                    afterHitCap = collectIntoListInBatches(
+                                        session = session,
+                                        chaptersToScan = upcomingChapters,
+                                        reverseChapterMatches = false,
+                                        target = afterAscending,
+                                        limit = maxAfterNeeded,
+                                        hasWorkAfterList = false,
+                                        onBatchProgress = {
+                                            emit(
+                                                SearchState(
+                                                    matches = emptyList(),
+                                                    scannedChapters = scannedChapters,
+                                                    totalChapters = totalChapters,
+                                                    isSearching = true,
+                                                ),
+                                            )
+                                        },
+                                    )
                                 }
                             }
-
-                            if (!truncated && upcomingChapters.isNotEmpty()) {
-                                scanChaptersInBatches(
-                                    session = session,
-                                    chaptersToScan = upcomingChapters,
-                                    reverseChapterMatches = false,
-                                    filterBeforeOnly = false,
-                                    hasWorkAfterList = false,
-                                )
-                            }
                         }
+
+                        // Balance before/after counts around current reading position when combined size exceeds maxResults.
+                        val keptAfter: Int
+                        val keptBefore: Int
+                        if (!query.includeAfterCurrent) {
+                            keptAfter = 0
+                            keptBefore = minOf(beforeDescending.size, query.maxResults)
+                        } else if (beforeDescending.size + afterAscending.size <= query.maxResults) {
+                            keptBefore = beforeDescending.size
+                            keptAfter = afterAscending.size
+                        } else {
+                            val half = query.maxResults / 2
+                            keptAfter = when {
+                                afterAscending.size <= half -> afterAscending.size
+                                beforeDescending.size <= query.maxResults - half ->
+                                    minOf(afterAscending.size, query.maxResults - beforeDescending.size)
+                                else -> half
+                            }
+                            keptBefore = minOf(beforeDescending.size, query.maxResults - keptAfter)
+                        }
+
+                        truncated = beforeHitCap ||
+                            afterHitCap ||
+                            (beforeDescending.size + afterAscending.size > query.maxResults)
+
+                        // Assemble in strict ascending book forward order:
+                        // [earliest kept prior ... nearest prior] + [nearest upcoming ... latest kept upcoming]
+                        for (i in (keptBefore - 1) downTo 0) {
+                            results.add(beforeDescending[i])
+                        }
+                        for (i in 0 until keptAfter) {
+                            results.add(afterAscending[i])
+                        }
+                        beforeCurrentCount = keptBefore
+                        afterCurrentCount = keptAfter
                     }
                 }
             }

@@ -21,7 +21,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.FormatListNumbered
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
@@ -56,13 +59,18 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -76,6 +84,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.moyue.reader.domain.model.SearchHistory
 import com.moyue.reader.domain.model.SearchMatch
 import com.moyue.reader.domain.model.SearchSortMode
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun SearchScreen(
@@ -171,6 +181,69 @@ fun SearchScreen(
 
                 else -> {
                     val searchState = uiState.searchState
+                    val listState = rememberLazyListState()
+                    val coroutineScope = rememberCoroutineScope()
+                    var listViewportHeightPx by remember { mutableIntStateOf(0) }
+                    var lastCenteredGeneration by remember { mutableLongStateOf(-1L) }
+
+                    val beforeMatches = remember(searchState.matches) {
+                        searchState.matches.filter { it.isBeforeOrAtCurrent }
+                    }
+                    val afterMatches = remember(searchState.matches) {
+                        searchState.matches.filter { !it.isBeforeOrAtCurrent }
+                    }
+
+                    val scrollToAnchor: suspend () -> Unit = {
+                        when (uiState.sortMode) {
+                            SearchSortMode.FIRST_OCCURRENCE -> {
+                                listState.scrollToItem(0, 0)
+                            }
+                            SearchSortMode.MOST_RECENT -> {
+                                if (uiState.hasReadingProgress) {
+                                    // Item layout in MOST_RECENT with progress:
+                                    // [0 .. beforeMatches.lastIndex] -> beforeMatches (ascending book order)
+                                    // [beforeMatches.size] -> current position anchor divider
+                                    // [beforeMatches.size + 1 ..] -> afterMatches (ascending book order)
+                                    val targetIndex = if (beforeMatches.isNotEmpty()) {
+                                        beforeMatches.lastIndex
+                                    } else {
+                                        0
+                                    }
+                                    val centerOffset = if (listViewportHeightPx > 0 && beforeMatches.isNotEmpty()) {
+                                        -(listViewportHeightPx * 0.36f).roundToInt()
+                                    } else {
+                                        0
+                                    }
+                                    listState.scrollToItem(targetIndex, centerOffset)
+                                } else if (searchState.matches.isNotEmpty()) {
+                                    val targetIndex = searchState.matches.lastIndex
+                                    val centerOffset = if (listViewportHeightPx > 0) {
+                                        -(listViewportHeightPx * 0.36f).roundToInt()
+                                    } else {
+                                        0
+                                    }
+                                    listState.scrollToItem(targetIndex, centerOffset)
+                                }
+                            }
+                        }
+                    }
+
+                    LaunchedEffect(
+                        uiState.searchGeneration,
+                        uiState.sortMode,
+                        searchState.isSearching,
+                        searchState.matches.size,
+                        listViewportHeightPx,
+                    ) {
+                        val readyToPosition = !searchState.isSearching &&
+                            searchState.matches.isNotEmpty() &&
+                            (uiState.sortMode == SearchSortMode.FIRST_OCCURRENCE || listViewportHeightPx > 0)
+                        if (readyToPosition && lastCenteredGeneration != uiState.searchGeneration) {
+                            lastCenteredGeneration = uiState.searchGeneration
+                            scrollToAnchor()
+                        }
+                    }
+
                     val showSummary = !searchState.isSearching || searchState.matches.isNotEmpty()
                     if (showSummary) {
                         SearchSummaryBar(
@@ -180,6 +253,12 @@ fun SearchScreen(
                             hasReadingProgress = uiState.hasReadingProgress,
                             includeAfterCurrent = uiState.includeAfterCurrent,
                             truncated = searchState.truncated,
+                            showJumpToNearest = uiState.sortMode == SearchSortMode.MOST_RECENT &&
+                                !searchState.isSearching &&
+                                searchState.matches.isNotEmpty(),
+                            onJumpToNearest = {
+                                coroutineScope.launch { scrollToAnchor() }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 6.dp),
@@ -198,9 +277,17 @@ fun SearchScreen(
                     } else {
                         SearchResultsList(
                             matches = searchState.matches,
+                            beforeMatches = beforeMatches,
+                            afterMatches = afterMatches,
                             sortMode = uiState.sortMode,
                             hasReadingProgress = uiState.hasReadingProgress,
                             includeAfterCurrent = uiState.includeAfterCurrent,
+                            listState = listState,
+                            onViewportHeightChanged = { heightPx ->
+                                if (heightPx > 0 && heightPx != listViewportHeightPx) {
+                                    listViewportHeightPx = heightPx
+                                }
+                            },
                             onMatchClick = { match ->
                                 keyboardController?.hide()
                                 onMatchClick(
@@ -327,7 +414,7 @@ private fun DualModeSortSwitcher(
     ) {
         SortModeCard(
             title = "首次出现排序",
-            subtitle = "从第1章正序",
+            subtitle = "书籍正序 · 从头查看",
             icon = Icons.Rounded.FormatListNumbered,
             selected = selectedMode == SearchSortMode.FIRST_OCCURRENCE,
             onClick = { onSelectMode(SearchSortMode.FIRST_OCCURRENCE) },
@@ -335,7 +422,7 @@ private fun DualModeSortSwitcher(
         )
         SortModeCard(
             title = "最近出现排序",
-            subtitle = if (hasReadingProgress) "当前进度倒序优先" else "末章倒序",
+            subtitle = if (hasReadingProgress) "书籍正序 · 最近居中" else "书籍正序 · 定位末章",
             icon = Icons.Rounded.Schedule,
             selected = selectedMode == SearchSortMode.MOST_RECENT,
             onClick = { onSelectMode(SearchSortMode.MOST_RECENT) },
@@ -524,6 +611,8 @@ private fun SearchSummaryBar(
     hasReadingProgress: Boolean,
     includeAfterCurrent: Boolean,
     truncated: Boolean,
+    showJumpToNearest: Boolean,
+    onJumpToNearest: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -560,18 +649,50 @@ private fun SearchSummaryBar(
                 }
             }
 
-            if (truncated) {
-                Surface(
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                    shape = RoundedCornerShape(6.dp),
-                ) {
-                    Text(
-                        text = "结果已截断",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (showJumpToNearest) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(6.dp),
+                        onClick = onJumpToNearest,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MyLocation,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                text = if (hasReadingProgress) "定位最近" else "定位末处",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                    }
+                }
+
+                if (truncated) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            text = "结果已截断",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
                 }
             }
         }
@@ -674,15 +795,15 @@ private fun SearchIdleAndHistorySection(
                     fontSize = 14.sp,
                 )
                 Text(
-                    text = "• 首次出现排序：从第 1 章正序检索，适合回溯人物或器物的最初登场。",
+                    text = "• 首次出现排序：按书籍正序从第 1 章开始浏览，适合回溯人物或器物的最初登场。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
                     text = if (hasReadingProgress) {
-                        "• 最近出现排序：以当前阅读位置为界，优先由近及远倒序呈现已读线索，并隔离后续剧透。"
+                        "• 最近出现排序：同样保持书籍正序（前文在上、后文在下），自动居中定位到离当前阅读进度最近的一处。"
                     } else {
-                        "• 最近出现排序：从末章倒序向前检索，快速定位后文最近提及。"
+                        "• 最近出现排序：保持书籍正序，自动定位到全书最后一次出现的位置。"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -749,68 +870,84 @@ private fun EmptySearchResultsState(
 @Composable
 private fun SearchResultsList(
     matches: List<SearchMatch>,
+    beforeMatches: List<SearchMatch>,
+    afterMatches: List<SearchMatch>,
     sortMode: SearchSortMode,
     hasReadingProgress: Boolean,
     includeAfterCurrent: Boolean,
+    listState: LazyListState,
+    onViewportHeightChanged: (Int) -> Unit,
     onMatchClick: (SearchMatch) -> Unit,
 ) {
-    val showSectionDividers =
-        sortMode == SearchSortMode.MOST_RECENT && hasReadingProgress && includeAfterCurrent
+    val showAnchoredReadingPosition = sortMode == SearchSortMode.MOST_RECENT && hasReadingProgress
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { size -> onViewportHeightChanged(size.height) },
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (showSectionDividers) {
-            val beforeMatches = matches.filter { it.isBeforeOrAtCurrent }
-            val afterMatches = matches.filter { !it.isBeforeOrAtCurrent }
-
+        if (showAnchoredReadingPosition) {
+            // 1. Earlier / read mentions in strict book forward order (earliest at top, nearest at bottom)
             if (beforeMatches.isNotEmpty()) {
-                item(key = "section_before_current") {
-                    SearchSectionDivider(
-                        title = "最近出现（当前阅读位置及之前）",
-                        isSpoilerSection = false,
-                    )
-                }
-                items(
+                val nearestIdx = beforeMatches.lastIndex
+                itemsIndexed(
                     items = beforeMatches,
-                    key = { "b_${it.chapterIndex}_${it.charOffsetInChapter}" },
-                ) { match ->
+                    key = { _, it -> "b_${it.chapterIndex}_${it.charOffsetInChapter}_${it.globalCharOffset}" },
+                ) { idx, match ->
                     SearchMatchCard(
                         match = match,
                         hasReadingProgress = hasReadingProgress,
+                        isNearestAnchor = idx == nearestIdx,
                         onClick = { onMatchClick(match) },
                     )
                 }
             }
 
-            if (afterMatches.isNotEmpty()) {
-                item(key = "section_after_current") {
+            // 2. Center anchor divider marking the user's current reading position
+            if (beforeMatches.isNotEmpty() || afterMatches.isNotEmpty()) {
+                item(key = "section_current_position_anchor") {
+                    val anchorTitle = when {
+                        includeAfterCurrent && afterMatches.isNotEmpty() ->
+                            "当前阅读位置 · 以上为前文 / 以下为后文"
+                        !includeAfterCurrent ->
+                            "当前阅读位置（已隐藏后续未读）"
+                        else ->
+                            "当前阅读位置（后文暂无匹配）"
+                    }
                     SearchSectionDivider(
-                        title = "后续章节（未读剧透区）",
-                        isSpoilerSection = true,
+                        title = anchorTitle,
+                        isSpoilerSection = false,
                     )
                 }
-                items(
+            }
+
+            // 3. Upcoming mentions in strict book forward order (nearest upcoming right below divider)
+            if (includeAfterCurrent && afterMatches.isNotEmpty()) {
+                itemsIndexed(
                     items = afterMatches,
-                    key = { "a_${it.chapterIndex}_${it.charOffsetInChapter}" },
-                ) { match ->
+                    key = { _, it -> "a_${it.chapterIndex}_${it.charOffsetInChapter}_${it.globalCharOffset}" },
+                ) { idx, match ->
                     SearchMatchCard(
                         match = match,
                         hasReadingProgress = hasReadingProgress,
+                        isNearestAnchor = beforeMatches.isEmpty() && idx == 0,
                         onClick = { onMatchClick(match) },
                     )
                 }
             }
         } else {
-            items(
+            val highlightLast = sortMode == SearchSortMode.MOST_RECENT && !hasReadingProgress && matches.isNotEmpty()
+            itemsIndexed(
                 items = matches,
-                key = { "${it.chapterIndex}_${it.charOffsetInChapter}_${it.globalCharOffset}" },
-            ) { match ->
+                key = { _, it -> "${it.chapterIndex}_${it.charOffsetInChapter}_${it.globalCharOffset}" },
+            ) { idx, match ->
                 SearchMatchCard(
                     match = match,
                     hasReadingProgress = hasReadingProgress,
+                    isNearestAnchor = highlightLast && idx == matches.lastIndex,
                     onClick = { onMatchClick(match) },
                 )
             }
@@ -856,6 +993,7 @@ private fun SearchSectionDivider(
 private fun SearchMatchCard(
     match: SearchMatch,
     hasReadingProgress: Boolean,
+    isNearestAnchor: Boolean = false,
     onClick: () -> Unit,
 ) {
     val isDark = isSystemInDarkTheme()
@@ -870,8 +1008,16 @@ private fun SearchMatchCard(
         Color(0xFF1F1D1A)
     }
 
-    val badgeInfo = remember(match, hasReadingProgress) {
-        resolveDistanceBadge(match, hasReadingProgress)
+    val badgeInfo = remember(match, hasReadingProgress, isNearestAnchor) {
+        val base = resolveDistanceBadge(match, hasReadingProgress)
+        if (isNearestAnchor) {
+            base.copy(
+                label = "${base.label} · 最近",
+                tone = BadgeTone.CURRENT,
+            )
+        } else {
+            base
+        }
     }
 
     val highlightedSnippet = remember(match.snippet, match.matchStartInSnippet, match.matchEndInSnippet, isDark) {
@@ -890,9 +1036,20 @@ private fun SearchMatchCard(
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = if (isNearestAnchor) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            },
         ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(
+            width = if (isNearestAnchor) 1.5.dp else 1.dp,
+            color = if (isNearestAnchor) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            },
+        ),
     ) {
         Column(
             modifier = Modifier
