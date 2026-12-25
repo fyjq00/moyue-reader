@@ -165,6 +165,7 @@ class TxtBookParser(
     private fun sniffMetadata(lines: List<String>): Pair<String?, String?> {
         var title: String? = null
         var author: String? = null
+        var fallbackBracketTitle: String? = null
         val limit = minOf(lines.size, METADATA_SNIFF_LINES)
         for (i in 0 until limit) {
             val line = lines[i].trim()
@@ -174,9 +175,24 @@ class TxtBookParser(
                     val candidate = match.groupValues[1]
                         .trim()
                         .removeSurrounding("《", "》")
+                        .removeSurrounding("<", ">")
                         .trim()
                     if (candidate.isNotEmpty() && candidate.length <= 80) {
                         title = candidate
+                    }
+                }
+            }
+            if (title == null && fallbackBracketTitle == null && i < 12) {
+                BRACKET_TITLE_REGEX.matchEntire(line)?.let { match ->
+                    val candidate = match.groupValues[1]
+                        .ifEmpty { match.groupValues[2] }
+                        .ifEmpty { match.groupValues[3] }
+                        .trim()
+                    if (candidate.isNotEmpty() &&
+                        candidate.length <= 60 &&
+                        !isWatermarkOrNonTitle(candidate)
+                    ) {
+                        fallbackBracketTitle = candidate
                     }
                 }
             }
@@ -190,7 +206,17 @@ class TxtBookParser(
             }
             if (title != null && author != null) break
         }
-        return title to author
+        return (title ?: fallbackBracketTitle) to author
+    }
+
+    private fun isWatermarkOrNonTitle(candidate: String): Boolean {
+        val lower = candidate.lowercase()
+        val blocked = listOf(
+            "轻小说文库", "輕小說文庫", "wenku8", "http://", "https://", "www.",
+            "简介", "簡介", "目录", "目錄", "内容简介", "內容簡介", "版权", "版權",
+            "制作信息", "製作信息", "声明", "聲明", "楔子", "序章", "前言",
+        )
+        return blocked.any { lower.contains(it) }
     }
 
     companion object {
@@ -200,6 +226,7 @@ class TxtBookParser(
         private const val STREAM_BUFFER_BYTES = 64 * 1024
 
         private val TITLE_PREFIX_REGEX = Regex("""^(?:书名|書名)\s*[：:]\s*(.+)$""")
-        private val AUTHOR_PREFIX_REGEX = Regex("""^作者\s*[：:]\s*(.+)$""")
+        private val BRACKET_TITLE_REGEX = Regex("""^(?:<([^<>]{1,60})>|《([^《》]{1,60})》|〈([^〈〉]{1,60})〉)$""")
+        private val AUTHOR_PREFIX_REGEX = Regex("""^(?:作者|著)\s*[：:]\s*(.+)$""")
     }
 }

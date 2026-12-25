@@ -54,6 +54,13 @@ interface BookDao {
         customChapterRegex: String?,
     )
 
+    @Query("UPDATE books SET title = :title, author = :author WHERE id = :bookId")
+    suspend fun updateBookMetadata(
+        bookId: String,
+        title: String,
+        author: String,
+    )
+
     @Query("UPDATE books SET collection_id = :collectionId WHERE id = :bookId")
     suspend fun updateCollectionId(bookId: String, collectionId: String?)
 

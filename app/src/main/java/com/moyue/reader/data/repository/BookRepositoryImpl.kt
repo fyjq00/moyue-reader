@@ -322,6 +322,294 @@ class BookRepositoryImpl(
         }
     }
 
+    override suspend fun updateBookMetadata(bookId: String, title: String, author: String) {
+        withContext(Dispatchers.IO) {
+            val cleanTitle = title.trim()
+            require(cleanTitle.isNotEmpty()) { "书名不能为空" }
+            val cleanAuthor = author.trim().ifEmpty { "未知作者" }
+            database.bookDao().updateBookMetadata(
+                bookId = bookId,
+                title = cleanTitle,
+                author = cleanAuthor,
+            )
+        }
+    }
+
+    override suspend fun createTxtBook(
+        title: String,
+        author: String,
+        initialChapterTitle: String,
+        initialBody: String,
+    ): Book = withContext(Dispatchers.IO) {
+        val cleanTitle = title.trim()
+        require(cleanTitle.isNotEmpty()) { "书名不能为空" }
+        val cleanAuthor = author.trim().ifEmpty { "未知作者" }
+        val cleanChapterTitle = initialChapterTitle.trim().ifEmpty { "第一章" }
+        val cleanBody = initialBody.replace("\r\n", "\n").replace('\r', '\n').trimEnd()
+
+        val bookId = UUID.randomUUID().toString()
+        val bookDir = File(context.filesDir, "books/$bookId")
+        try {
+            if (!bookDir.exists() && !bookDir.mkdirs()) {
+                throw IllegalStateException("无法创建书籍目录")
+            }
+            val safeFileName = sanitizeFileName("$cleanTitle.txt")
+            val sourceFile = File(bookDir, safeFileName)
+            val fullText = buildString {
+                append(cleanChapterTitle)
+                if (cleanBody.isNotEmpty()) {
+                    append('\n')
+                    append(cleanBody)
+                }
+                append('\n')
+            }
+            sourceFile.writeText(fullText, Charsets.UTF_8)
+
+            val contentFile = File(bookDir, "content.utf8")
+            val chapterContent = fullText.trimEnd('\n')
+            val writtenMeta = BookContentStore(contentFile).openWriter().use { writer ->
+                writer.writeChapter(
+                    index = 0,
+                    title = cleanChapterTitle,
+                    content = chapterContent,
+                )
+            }
+
+            val now = System.currentTimeMillis()
+            val bookEntity = BookEntity(
+                id = bookId,
+                title = cleanTitle,
+                author = cleanAuthor,
+                format = BookFormat.TXT.name,
+                sourceFilePath = sourceFile.absolutePath,
+                contentFilePath = contentFile.absolutePath,
+                coverPath = null,
+                detectedCharset = Charsets.UTF_8.name(),
+                totalChapters = 1,
+                totalCharCount = writtenMeta.charCount.toLong(),
+                currentChapterIndex = 0,
+                currentCharOffset = 0,
+                lastReadTime = 0L,
+                addedTime = now,
+                convertToSimplifiedOverride = null,
+                customChapterRegex = null,
+            )
+            database.withTransaction {
+                database.bookDao().upsert(bookEntity)
+                database.chapterDao().insertAll(listOf(writtenMeta.toEntity(bookId)))
+            }
+            bookEntity.toDomain()
+        } catch (t: Throwable) {
+            bookDir.deleteRecursively()
+            throw t
+        }
+    }
+
+    override suspend fun saveTxtChapterEdit(
+        bookId: String,
+        chapterIndex: Int,
+        newTitle: String,
+        newBody: String,
+    ): List<Chapter> = withContext(Dispatchers.IO) {
+        val bookEntity = database.bookDao().getById(bookId)
+            ?: throw IllegalArgumentException("未找到该书籍")
+        require(bookEntity.format == BookFormat.TXT.name) { "仅支持编辑 TXT 格式书籍" }
+
+        val cleanTitle = newTitle.trim().ifEmpty { "第 ${chapterIndex + 1} 章" }
+        val normalizedBody = newBody.replace("\r\n", "\n").replace('\r', '\n').trim('\n')
+
+        val existingChapters = database.chapterDao().getByBookId(bookId).map { it.toDomain() }
+        val store = BookContentStore(File(bookEntity.contentFilePath))
+        val editableList = existingChapters.map { ch ->
+            Triple(ch.title, store.readChapter(ch), ch.volumeTitle)
+        }.toMutableList()
+
+        val updatedContent = if (normalizedBody.isEmpty()) {
+            cleanTitle
+        } else {
+            "$cleanTitle\n$normalizedBody"
+        }
+
+        if (chapterIndex in editableList.indices) {
+            val prevVolume = editableList[chapterIndex].third
+            editableList[chapterIndex] = Triple(cleanTitle, updatedContent, prevVolume)
+        } else {
+            editableList.add(Triple(cleanTitle, updatedContent, null))
+        }
+
+        rewriteTxtBookFromChapters(bookEntity, editableList)
+    }
+
+    override suspend fun appendTxtChapter(
+        bookId: String,
+        chapterTitle: String,
+        body: String,
+    ): List<Chapter> = withContext(Dispatchers.IO) {
+        val bookEntity = database.bookDao().getById(bookId)
+            ?: throw IllegalArgumentException("未找到该书籍")
+        require(bookEntity.format == BookFormat.TXT.name) { "仅支持编辑 TXT 格式书籍" }
+
+        val existingChapters = database.chapterDao().getByBookId(bookId).map { it.toDomain() }
+        val cleanTitle = chapterTitle.trim().ifEmpty { "第 ${existingChapters.size + 1} 章" }
+        val normalizedBody = body.replace("\r\n", "\n").replace('\r', '\n').trim('\n')
+        val newContent = if (normalizedBody.isEmpty()) cleanTitle else "$cleanTitle\n$normalizedBody"
+
+        val store = BookContentStore(File(bookEntity.contentFilePath))
+        val editableList = existingChapters.map { ch ->
+            Triple(ch.title, store.readChapter(ch), ch.volumeTitle)
+        }.toMutableList()
+        val lastVolume = editableList.lastOrNull()?.third
+        editableList.add(Triple(cleanTitle, newContent, lastVolume))
+
+        rewriteTxtBookFromChapters(bookEntity, editableList)
+    }
+
+    override suspend fun deleteTxtChapter(
+        bookId: String,
+        chapterIndex: Int,
+    ): List<Chapter> = withContext(Dispatchers.IO) {
+        val bookEntity = database.bookDao().getById(bookId)
+            ?: throw IllegalArgumentException("未找到该书籍")
+        require(bookEntity.format == BookFormat.TXT.name) { "仅支持编辑 TXT 格式书籍" }
+
+        val existingChapters = database.chapterDao().getByBookId(bookId).map { it.toDomain() }
+        require(existingChapters.size > 1) { "至少需保留一个章节，无法删除最后一章" }
+        require(chapterIndex in existingChapters.indices) { "章节索引无效" }
+
+        val store = BookContentStore(File(bookEntity.contentFilePath))
+        val editableList = existingChapters.mapIndexedNotNull { idx, ch ->
+            if (idx == chapterIndex) null else Triple(ch.title, store.readChapter(ch), ch.volumeTitle)
+        }
+
+        rewriteTxtBookFromChapters(bookEntity, editableList)
+    }
+
+    override suspend fun exportTxtToUri(bookId: String, destinationUri: Uri) {
+        withContext(Dispatchers.IO) {
+            val bookEntity = database.bookDao().getById(bookId)
+                ?: throw IllegalArgumentException("未找到该书籍")
+            require(bookEntity.format == BookFormat.TXT.name) { "仅支持导出 TXT 格式书籍" }
+
+            val sourceFile = File(bookEntity.sourceFilePath)
+            val fallbackContentFile = File(bookEntity.contentFilePath)
+            val fileToExport = when {
+                sourceFile.exists() && sourceFile.isFile -> sourceFile
+                fallbackContentFile.exists() && fallbackContentFile.isFile -> fallbackContentFile
+                else -> throw IllegalStateException("找不到可导出的 TXT 源文件")
+            }
+
+            val outStream = context.contentResolver.openOutputStream(destinationUri)
+                ?: throw IllegalStateException("无法写入目标文件位置")
+            outStream.use { out ->
+                fileToExport.inputStream().use { input ->
+                    input.copyTo(out)
+                }
+            }
+        }
+    }
+
+    private suspend fun rewriteTxtBookFromChapters(
+        bookEntity: BookEntity,
+        chaptersData: List<Triple<String, String, String?>>,
+    ): List<Chapter> {
+        val bookId = bookEntity.id
+        val bookDir = File(bookEntity.contentFilePath).parentFile
+            ?: File(context.filesDir, "books/$bookId")
+        bookDir.mkdirs()
+
+        // 1. Atomically rewrite content.utf8 via BookContentStore
+        val contentFile = File(bookEntity.contentFilePath)
+        val tmpContent = File(bookDir, "content.utf8.tmp")
+        val writtenMetas = ArrayList<com.moyue.reader.core.parser.ParsedChapterMeta>(chaptersData.size)
+        val totalChars: Long
+        BookContentStore(tmpContent).openWriter().use { writer ->
+            chaptersData.forEachIndexed { idx, (title, rawContent, volTitle) ->
+                val textToWrite = if (idx < chaptersData.lastIndex && !rawContent.endsWith('\n')) {
+                    rawContent + '\n'
+                } else {
+                    rawContent
+                }
+                writtenMetas.add(
+                    writer.writeChapter(
+                        index = idx,
+                        title = title,
+                        content = textToWrite,
+                        volumeTitle = volTitle,
+                    ),
+                )
+            }
+            totalChars = writer.totalCharsWritten
+        }
+        replaceFileAtomically(tmpContent, contentFile)
+
+        // 2. Atomically rewrite source .txt file in UTF-8 so sourceFile stays in sync with edits
+        val sourceFile = if (bookEntity.sourceFilePath.isNotBlank()) {
+            File(bookEntity.sourceFilePath)
+        } else {
+            File(bookDir, sanitizeFileName("${bookEntity.title}.txt"))
+        }
+        val tmpSource = File(bookDir, "source.txt.tmp")
+        tmpSource.bufferedWriter(Charsets.UTF_8).use { bw ->
+            var lastVolume: String? = null
+            chaptersData.forEachIndexed { idx, (_, rawContent, volTitle) ->
+                if (!volTitle.isNullOrBlank() && volTitle != lastVolume) {
+                    if (idx > 0) bw.write("\n\n")
+                    bw.write(volTitle)
+                    bw.write("\n\n")
+                    lastVolume = volTitle
+                } else if (idx > 0) {
+                    bw.write("\n\n")
+                }
+                bw.write(rawContent.trimEnd('\n'))
+            }
+            bw.write("\n")
+        }
+        replaceFileAtomically(tmpSource, sourceFile)
+
+        // 3. Update Room chapters + metadata (preserving custom book title, author, collectionId!)
+        val newChapterEntities = writtenMetas.map { it.toEntity(bookId) }
+        val clampedChapterIdx = if (newChapterEntities.isEmpty()) {
+            0
+        } else {
+            bookEntity.currentChapterIndex.coerceIn(0, newChapterEntities.lastIndex)
+        }
+        val maxOffset = newChapterEntities.getOrNull(clampedChapterIdx)?.charCount ?: 0
+        val clampedOffset = bookEntity.currentCharOffset.coerceIn(0, maxOffset)
+
+        database.withTransaction {
+            database.bookDao().updateChapterMetadata(
+                bookId = bookId,
+                totalChapters = newChapterEntities.size,
+                totalCharCount = totalChars,
+                customChapterRegex = bookEntity.customChapterRegex,
+            )
+            if (clampedChapterIdx != bookEntity.currentChapterIndex ||
+                clampedOffset != bookEntity.currentCharOffset
+            ) {
+                database.bookDao().updateReadingProgress(
+                    bookId = bookId,
+                    chapterIndex = clampedChapterIdx,
+                    charOffset = clampedOffset,
+                    lastReadTime = bookEntity.lastReadTime,
+                )
+            }
+            database.chapterDao().replaceBookChapters(bookId, newChapterEntities)
+        }
+
+        evictBookFromCache(bookId)
+        return database.chapterDao().getByBookId(bookId).map { it.toDomain() }
+    }
+
+    private fun replaceFileAtomically(tempFile: File, targetFile: File) {
+        if (targetFile.exists() && !targetFile.delete()) {
+            tempFile.copyTo(targetFile, overwrite = true)
+            tempFile.delete()
+        } else if (!tempFile.renameTo(targetFile)) {
+            tempFile.copyTo(targetFile, overwrite = true)
+            tempFile.delete()
+        }
+    }
+
     private suspend fun importComicUri(
         uri: Uri,
         displayName: String,

@@ -370,6 +370,54 @@ class BookshelfViewModel(
         }
     }
 
+    fun updateBookMetadata(bookId: String, newTitle: String, newAuthor: String) {
+        val cleanTitle = newTitle.trim()
+        if (cleanTitle.isEmpty()) {
+            _events.tryEmit("书名不能为空")
+            return
+        }
+        val cleanAuthor = newAuthor.trim().ifEmpty { "未知作者" }
+        viewModelScope.launch {
+            runCatching {
+                bookRepository.updateBookMetadata(bookId, cleanTitle, cleanAuthor)
+            }.onSuccess {
+                _events.tryEmit("已更新为《$cleanTitle》· $cleanAuthor")
+            }.onFailure { error ->
+                _events.tryEmit("修改失败：${error.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun createTxtBook(
+        title: String,
+        author: String,
+        initialChapterTitle: String,
+        initialBody: String,
+        onCreated: ((Book) -> Unit)? = null,
+    ) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) {
+            _events.tryEmit("书名不能为空")
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                bookRepository.createTxtBook(
+                    title = cleanTitle,
+                    author = author,
+                    initialChapterTitle = initialChapterTitle,
+                    initialBody = initialBody,
+                )
+            }.onSuccess { created ->
+                activeTabFlow.value = BookshelfTab.NOVEL
+                _events.tryEmit("已创建 TXT 书籍《${created.title}》")
+                onCreated?.invoke(created)
+            }.onFailure { error ->
+                _events.tryEmit("创建 TXT 失败：${error.message ?: "未知错误"}")
+            }
+        }
+    }
+
     companion object {
         internal fun buildBookshelfUiState(
             allBooks: List<Book>,

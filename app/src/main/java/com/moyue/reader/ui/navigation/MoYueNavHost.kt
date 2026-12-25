@@ -40,6 +40,8 @@ import com.moyue.reader.ui.bookshelf.BookshelfScreen
 import com.moyue.reader.ui.bookshelf.BookshelfViewModel
 import com.moyue.reader.ui.comic.ComicReaderScreen
 import com.moyue.reader.ui.comic.ComicReaderViewModel
+import com.moyue.reader.ui.editor.TxtEditorScreen
+import com.moyue.reader.ui.editor.TxtEditorViewModel
 import com.moyue.reader.ui.reader.ReaderScreen
 import com.moyue.reader.ui.reader.ReaderViewModel
 import com.moyue.reader.ui.search.SearchScreen
@@ -58,11 +60,15 @@ private object MoYueRoutes {
     const val BOOKSHELF = "bookshelf"
     const val READER = "reader/{bookId}"
     const val COMIC_READER = "comic/{bookId}"
+    const val TXT_EDITOR = "txt_editor/{bookId}/{chapterIndex}"
     const val SEARCH = "search/{bookId}/{chapterIndex}/{charOffset}"
 
     fun reader(bookId: String): String = "reader/${Uri.encode(bookId)}"
 
     fun comicReader(bookId: String): String = "comic/${Uri.encode(bookId)}"
+
+    fun txtEditor(bookId: String, chapterIndex: Int = 0): String =
+        "txt_editor/${Uri.encode(bookId)}/$chapterIndex"
 
     fun search(
         bookId: String,
@@ -75,6 +81,7 @@ private object SearchJumpKeys {
     const val CHAPTER = "jump_chapter"
     const val OFFSET = "jump_offset"
     const val KEYWORD = "jump_keyword"
+    const val TXT_EDITED = "txt_edited"
 }
 
 private data class IncomingUriMeta(
@@ -223,6 +230,44 @@ fun MoYueNavHost(
                         navController.navigate(MoYueRoutes.reader(book.id))
                     }
                 },
+                onEditTxtBook = { book ->
+                    navController.navigate(
+                        MoYueRoutes.txtEditor(book.id, book.currentChapterIndex),
+                    )
+                },
+            )
+        }
+
+        composable(
+            route = MoYueRoutes.TXT_EDITOR,
+            arguments = listOf(
+                navArgument("bookId") { type = NavType.StringType },
+                navArgument("chapterIndex") { type = NavType.IntType },
+            ),
+        ) { backStackEntry ->
+            val encodedBookId = backStackEntry.arguments?.getString("bookId").orEmpty()
+            val bookId = Uri.decode(encodedBookId)
+            val chapterIndex = backStackEntry.arguments?.getInt("chapterIndex") ?: 0
+
+            val editorViewModel: TxtEditorViewModel = viewModel(
+                factory = TxtEditorViewModel.factory(
+                    bookId = bookId,
+                    initialChapterIndex = chapterIndex,
+                    bookRepository = appContainer.bookRepository,
+                ),
+            )
+
+            TxtEditorScreen(
+                viewModel = editorViewModel,
+                onBack = { didModify ->
+                    if (didModify) {
+                        navController.previousBackStackEntry?.savedStateHandle?.set(
+                            SearchJumpKeys.TXT_EDITED,
+                            true,
+                        )
+                    }
+                    navController.popBackStack()
+                },
             )
         }
 
@@ -298,6 +343,17 @@ fun MoYueNavHost(
                 }
             }
 
+            val txtEdited by savedStateHandle
+                .getStateFlow<Boolean>(SearchJumpKeys.TXT_EDITED, false)
+                .collectAsStateWithLifecycle()
+
+            LaunchedEffect(txtEdited) {
+                if (txtEdited) {
+                    readerViewModel.reloadCurrentChapterAfterEdit()
+                    savedStateHandle.remove<Boolean>(SearchJumpKeys.TXT_EDITED)
+                }
+            }
+
             ReaderScreen(
                 viewModel = readerViewModel,
                 chineseConverter = appContainer.chineseConverter,
@@ -310,6 +366,9 @@ fun MoYueNavHost(
                             charOffset = charOffset,
                         ),
                     )
+                },
+                onEditTxt = { id, chapterIndex ->
+                    navController.navigate(MoYueRoutes.txtEditor(id, chapterIndex))
                 },
             )
         }

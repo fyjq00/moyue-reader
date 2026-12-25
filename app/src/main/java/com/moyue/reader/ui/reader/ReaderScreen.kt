@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Search
@@ -155,6 +156,7 @@ fun ReaderScreen(
     chineseConverter: ChineseConverter,
     onBack: () -> Unit,
     onOpenSearch: (bookId: String, chapterIndex: Int, charOffset: Int) -> Unit,
+    onEditTxt: (bookId: String, chapterIndex: Int) -> Unit = { _, _ -> },
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val palette = ReaderThemePalette.forTheme(uiState.settings.theme)
@@ -486,6 +488,7 @@ fun ReaderScreen(
                     ReaderTopOverlayBar(
                         title = uiState.displayChapterTitle,
                         effectiveSimplified = uiState.effectiveSimplified,
+                        isTxtBook = uiState.book?.format == BookFormat.TXT,
                         highlightKeyword = highlightKeyword,
                         palette = palette,
                         onBack = {
@@ -493,6 +496,11 @@ fun ReaderScreen(
                             onBack()
                         },
                         onToggleSimplified = viewModel::quickToggleSimplified,
+                        onEditTxt = {
+                            val bookId = uiState.book?.id ?: return@ReaderTopOverlayBar
+                            viewModel.saveProgressImmediately()
+                            onEditTxt(bookId, uiState.currentChapterIndex)
+                        },
                         onAddBookmark = viewModel::addCurrentBookmark,
                         onOpenSearch = {
                             val bookId = uiState.book?.id ?: return@ReaderTopOverlayBar
@@ -2067,10 +2075,12 @@ private fun BookEndFooterMark(palette: ReaderThemePalette) {
 private fun ReaderTopOverlayBar(
     title: String,
     effectiveSimplified: Boolean,
+    isTxtBook: Boolean,
     highlightKeyword: String?,
     palette: ReaderThemePalette,
     onBack: () -> Unit,
     onToggleSimplified: () -> Unit,
+    onEditTxt: () -> Unit,
     onAddBookmark: () -> Unit,
     onOpenSearch: () -> Unit,
     onClearHighlight: () -> Unit,
@@ -2125,6 +2135,15 @@ private fun ReaderTopOverlayBar(
                     ),
                     modifier = Modifier.height(32.dp),
                 )
+                if (isTxtBook) {
+                    IconButton(onClick = onEditTxt) {
+                        Icon(
+                            imageVector = Icons.Rounded.EditNote,
+                            contentDescription = "编辑 TXT",
+                            tint = palette.text,
+                        )
+                    }
+                }
                 IconButton(onClick = onAddBookmark) {
                     Icon(
                         imageVector = Icons.Rounded.BookmarkAdd,

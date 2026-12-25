@@ -46,11 +46,21 @@ object SmartChapterDetector {
     )
 
     private val VOLUME_HEADER_REGEX = Regex(
-        """^(?:第\s*[$NUMERAL_CHARS]{1,6}\s*卷|卷\s*[$VOLUME_NUMERAL_CHARS]{1,4})(?:\s*[:：\-—·\s].{0,36})?$"""
+        """^(?:第\s*[$NUMERAL_CHARS]{1,6}\s*卷|卷\s*[$VOLUME_NUMERAL_CHARS]{1,4})(?:\s*[:：\-—·\s].{0,56})?$"""
     )
 
     private val COMBINED_VOLUME_CHAPTER_REGEX = Regex(
         """^((?:第\s*[$NUMERAL_CHARS]{1,6}\s*卷|卷\s*[$VOLUME_NUMERAL_CHARS]{1,4})(?:\s*[:：\-—·\s].{0,28}?)?)\s+(${LEADING_CHAPTER_PREFIX}${CHAPTER_MARKER_CORE}.*)$"""
+    )
+
+    /**
+     * WenKu8 / light-novel style combined volume + chapter headings, e.g.:
+     * `第一卷 任性绯红 PROLOGUE`, `第一卷 任性绯红 ACT1 FIRST JOB`,
+     * `第八卷 追击绯红 SKETCH01 PERFORMANCE CRIMSON`, `第一卷 任性绯红 后记`.
+     */
+    private val COMBINED_VOLUME_LIGHTNOVEL_REGEX = Regex(
+        """^((?:第\s*[$NUMERAL_CHARS]{1,6}\s*卷|卷\s*[$VOLUME_NUMERAL_CHARS]{1,4})(?:\s+[^\s]{1,20})?)\s+((?:PROLOGUE|EPILOGUE|EOILOGUE|INTERLUDE|ACT\s*[0-9lI]+|SKETCH\s*\d+|CHAPTER\s*\d+|PART\s*\d+|SCENE\s*\d+|STAGE\s*\d+|EPISODE\s*\d+|序章|序幕|序言|楔子|终章|終章|尾声|尾聲|后记|後記|番外|间章|間章|幕间|幕間|插图|插圖|特典|短篇)(?:$|[\s：:·\-—&].*))$""",
+        RegexOption.IGNORE_CASE,
     )
 
     private val SPECIAL_MARKER_REGEX = Regex(
@@ -143,7 +153,8 @@ object SmartChapterDetector {
             return chunkByParagraphs(lines)
         }
 
-        return buildChaptersFromMarkers(lines, markers)
+        val normalizedMarkers = splitRepeatedVolumePrefixMarkers(markers)
+        return buildChaptersFromMarkers(lines, normalizedMarkers)
     }
 
     private fun compileCustomRegex(customRegex: String?): Regex? {
@@ -209,8 +220,34 @@ object SmartChapterDetector {
                 }
             }
 
+            // 1b. Light-novel / WenKu8 combined volume + chapter (e.g. "第一卷 任性绯红 ACT1 FIRST JOB", "第一卷 任性绯红 后记")
+            val lnCombinedMatch = COMBINED_VOLUME_LIGHTNOVEL_REGEX.matchEntire(trimmed)
+            if (lnCombinedMatch != null && trimmed.length <= 68) {
+                val volumePart = lnCombinedMatch.groupValues[1]
+                    .trim()
+                    .trimEnd('：', ':', '-', '—', '·')
+                    .trim()
+                val chapterPart = lnCombinedMatch.groupValues[2].trim()
+                if (volumePart.isNotEmpty() &&
+                    chapterPart.isNotEmpty() &&
+                    !isVolumeFalsePositive(volumePart) &&
+                    !containsUrlOrWatermark(trimmed) &&
+                    !containsAnywherePsKeyword(trimmed)
+                ) {
+                    markers.add(
+                        DetectedMarker(
+                            lineIndex = i,
+                            kind = MarkerKind.VOLUME_AND_CHAPTER,
+                            title = chapterPart,
+                            volumeTitle = volumePart,
+                        )
+                    )
+                    continue
+                }
+            }
+
             // 2. Standalone volume header (e.g. "第一卷 少年游", "卷三 江湖路")
-            if (trimmed.length <= MAX_HEADING_LENGTH &&
+            if (trimmed.length <= 64 &&
                 VOLUME_HEADER_REGEX.matches(trimmed) &&
                 !isVolumeFalsePositive(trimmed)
             ) {
@@ -430,6 +467,114 @@ object SmartChapterDetector {
         return left.length in 2..16 && right.length in 2..16
     }
 
+    /**
+     * Promotes `VOLUME` markers that repeat the same `第X卷 <卷名>` prefix as neighboring
+     * `VOLUME_AND_CHAPTER` or `VOLUME` markers into `VOLUME_AND_CHAPTER` so all chapters
+     * in that volume stay cleanly grouped under one shared volume header.
+     */
+    private fun splitRepeatedVolumePrefixMarkers(
+        markers: List<DetectedMarker>,
+    ): List<DetectedMarker> {
+        if (markers.size < 2) return markers
+        val out = markers.toMutableList()
+
+        // Pass 1: Collect all known volume prefixes from VOLUME_AND_CHAPTER markers and
+        // promote any VOLUME marker that starts with "<knownVolume> <subtitle>".
+        val knownVolumes = out
+            .asSequence()
+            .filter { it.kind == MarkerKind.VOLUME_AND_CHAPTER && !it.volumeTitle.isNullOrBlank() }
+            .map { it.volumeTitle!! }
+            .toSet()
+        if (knownVolumes.isNotEmpty()) {
+            for (idx in out.indices) {
+                val m = out[idx]
+                if (m.kind != MarkerKind.VOLUME) continue
+                val matchedVol = knownVolumes.firstOrNull { vol ->
+                    m.title.startsWith(vol) &&
+                        m.title.length > vol.length &&
+                        m.title[vol.length].isWhitespace()
+                }
+                if (matchedVol != null) {
+                    val remainder = m.title.substring(matchedVol.length).trim()
+                    if (remainder.isNotEmpty()) {
+                        out[idx] = m.copy(
+                            kind = MarkerKind.VOLUME_AND_CHAPTER,
+                            title = remainder,
+                            volumeTitle = matchedVol,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Group consecutive remaining VOLUME markers sharing the same first 2 tokens ("第X卷 卷名").
+        var i = 0
+        while (i < out.size) {
+            if (out[i].kind != MarkerKind.VOLUME) {
+                i++
+                continue
+            }
+            var j = i
+            while (j < out.size && out[j].kind == MarkerKind.VOLUME) {
+                j++
+            }
+            if (j - i >= 2) {
+                var runStart = i
+                while (runStart < j) {
+                    val tokens = out[runStart].title.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+                    if (tokens.size < 3) {
+                        runStart++
+                        continue
+                    }
+                    val candidatePrefix = "${tokens[0]} ${tokens[1]}"
+                    var runEnd = runStart + 1
+                    while (runEnd < j) {
+                        val nextTokens = out[runEnd].title.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+                        if (nextTokens.size >= 3 && "${nextTokens[0]} ${nextTokens[1]}" == candidatePrefix) {
+                            runEnd++
+                        } else {
+                            break
+                        }
+                    }
+                    if (runEnd - runStart >= 2) {
+                        for (k in runStart until runEnd) {
+                            val m = out[k]
+                            val remainder = m.title.removePrefix(candidatePrefix).trim()
+                            if (remainder.isNotEmpty()) {
+                                out[k] = m.copy(
+                                    kind = MarkerKind.VOLUME_AND_CHAPTER,
+                                    title = remainder,
+                                    volumeTitle = candidatePrefix,
+                                )
+                            }
+                        }
+                    }
+                    runStart = runEnd
+                }
+            }
+            i = j
+        }
+        return out
+    }
+
+    private fun isMetadataOrWatermarkHeaderLine(line: String): Boolean {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return true
+        val lower = trimmed.lowercase()
+        if (containsUrlOrWatermark(trimmed)) return true
+        if (lower.contains("轻小说文库") || lower.contains("輕小說文庫") || lower.contains("wenku8")) {
+            return true
+        }
+        if (Regex("""^[★☆═=─\-*·•\s]+$""").matches(trimmed)) return true
+        if (Regex("""^(?:书名|書名|作者|著|译者|譯者|插画|插畫|简介|簡介|内容简介|內容簡介)\s*[:：].*$""").matches(trimmed)) {
+            return true
+        }
+        if (Regex("""^[<《〈][^>》〉]{1,40}[>》〉]$""").matches(trimmed)) {
+            return true
+        }
+        return false
+    }
+
     private fun buildChaptersFromMarkers(
         lines: List<String>,
         markers: List<DetectedMarker>,
@@ -438,12 +583,15 @@ object SmartChapterDetector {
         var nextIndex = 0
         var currentVolumeTitle: String? = null
 
-        // Check preface before first marker
+        // Check preface before first marker (ignore pure header/watermark/title blocks)
         val firstMarkerLine = markers.first().lineIndex
         if (firstMarkerLine > 0) {
             val prefaceLines = trimAndCollapseBlankLines(lines.subList(0, firstMarkerLine))
-            val prefaceText = prefaceLines.joinToString("\n")
-            if (prefaceText.length >= MIN_PREFACE_LENGTH) {
+            val meaningfulPrefaceText = prefaceLines
+                .filterNot { isMetadataOrWatermarkHeaderLine(it) }
+                .joinToString("\n")
+            if (meaningfulPrefaceText.length >= MIN_PREFACE_LENGTH) {
+                val prefaceText = prefaceLines.joinToString("\n")
                 result.add(
                     DetectedChapter(
                         index = nextIndex++,

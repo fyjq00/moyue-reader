@@ -55,6 +55,35 @@ interface BookRepository {
 
     suspend fun updateComicReadingMode(bookId: String, mode: String?)
 
+    suspend fun updateBookMetadata(bookId: String, title: String, author: String)
+
+    suspend fun createTxtBook(
+        title: String,
+        author: String,
+        initialChapterTitle: String = "第一章",
+        initialBody: String = "",
+    ): Book
+
+    suspend fun saveTxtChapterEdit(
+        bookId: String,
+        chapterIndex: Int,
+        newTitle: String,
+        newBody: String,
+    ): List<Chapter>
+
+    suspend fun appendTxtChapter(
+        bookId: String,
+        chapterTitle: String,
+        body: String,
+    ): List<Chapter>
+
+    suspend fun deleteTxtChapter(
+        bookId: String,
+        chapterIndex: Int,
+    ): List<Chapter>
+
+    suspend fun exportTxtToUri(bookId: String, destinationUri: Uri)
+
     fun observeChapters(bookId: String): Flow<List<Chapter>>
 
     suspend fun getChapters(bookId: String): List<Chapter>

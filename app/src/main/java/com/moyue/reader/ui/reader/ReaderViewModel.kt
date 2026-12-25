@@ -1339,6 +1339,39 @@ class ReaderViewModel(
         }
     }
 
+    fun reloadCurrentChapterAfterEdit() {
+        viewModelScope.launch {
+            val freshChapters = bookRepository.getChapters(bookId)
+            prefetchJob?.cancel()
+            appendScrollJob?.cancel()
+            prependScrollJob?.cancel()
+            reformatJob?.cancel()
+            isAppendingScrollChapter = false
+            isPrependingScrollChapter = false
+            rawChapters = freshChapters
+            clearFormattedChapterCache()
+            ChapterPaginator.clearCache()
+            if (freshChapters.isEmpty()) return@launch
+            val safeIdx = _uiState.value.currentChapterIndex.coerceIn(0, freshChapters.lastIndex)
+            val safeOffset = _uiState.value.currentCharOffset.coerceIn(0, freshChapters[safeIdx].charCount)
+            _uiState.update {
+                it.copy(
+                    scrollChapters = emptyList(),
+                    scrollPrependEvent = null,
+                    prefetchedPrevChapter = null,
+                    prefetchedNextChapter = null,
+                )
+            }
+            loadChapter(
+                chapterIndex = safeIdx,
+                targetCharOffset = safeOffset,
+                highlightKeyword = null,
+                landOnLastPage = false,
+                forceReload = true,
+            )
+        }
+    }
+
     fun reparseTxtChapters(customRegex: String?) {
         val book = _uiState.value.book ?: return
         val isTxt = book.format == BookFormat.TXT

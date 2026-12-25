@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FolderDelete
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
@@ -91,6 +92,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.moyue.reader.domain.model.Book
 import com.moyue.reader.domain.model.BookCollection
+import com.moyue.reader.domain.model.BookFormat
 import com.moyue.reader.domain.model.BookshelfLayoutMode
 import com.moyue.reader.domain.model.BookshelfTab
 
@@ -99,6 +101,7 @@ import com.moyue.reader.domain.model.BookshelfTab
 fun BookshelfScreen(
     viewModel: BookshelfViewModel,
     onOpenBook: (Book) -> Unit,
+    onEditTxtBook: (Book) -> Unit = {},
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -107,8 +110,11 @@ fun BookshelfScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showCollectionOverflowMenu by remember { mutableStateOf(false) }
     var showComicImportSheet by remember { mutableStateOf(false) }
+    var showNovelActionSheet by remember { mutableStateOf(false) }
+    var showCreateTxtDialog by remember { mutableStateOf(false) }
 
     var bookPendingDeletion by remember { mutableStateOf<Book?>(null) }
+    var bookForEditMetadata by remember { mutableStateOf<Book?>(null) }
     var bookForActionSheet by remember { mutableStateOf<BookshelfBookItem?>(null) }
     var collectionForActionSheet by remember { mutableStateOf<BookshelfEntry.CollectionFolder?>(null) }
     var bookForMoveToCollection by remember { mutableStateOf<BookshelfBookItem?>(null) }
@@ -478,6 +484,16 @@ fun BookshelfScreen(
                                         )
                                     } else {
                                         DropdownMenuItem(
+                                            text = { Text("新建 TXT 书籍") },
+                                            leadingIcon = {
+                                                Icon(Icons.Rounded.EditNote, contentDescription = null)
+                                            },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                showCreateTxtDialog = true
+                                            },
+                                        )
+                                        DropdownMenuItem(
                                             text = { Text("导入内置示例书") },
                                             leadingIcon = {
                                                 Icon(Icons.Rounded.AutoStories, contentDescription = null)
@@ -502,13 +518,13 @@ fun BookshelfScreen(
                         if (isComicTab) {
                             showComicImportSheet = true
                         } else {
-                            launchNovelFilePicker()
+                            showNovelActionSheet = true
                         }
                     },
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
-                    text = { Text(if (isComicTab) "导入漫画" else "导入书籍") },
+                    text = { Text(if (isComicTab) "导入漫画" else "导入 / 新建") },
                 )
             }
         },
@@ -532,6 +548,8 @@ fun BookshelfScreen(
                             collectionDisplayNames = uiState.collectionDisplayNames,
                             onOpenBook = onOpenBook,
                             onBookLongPress = { bookForActionSheet = it },
+                            onEditMetadata = { bookForEditMetadata = it },
+                            onEditTxtBook = onEditTxtBook,
                             onMoveToCollection = { bookForMoveToCollection = it },
                             onRequestDelete = { bookPendingDeletion = it },
                         )
@@ -552,6 +570,8 @@ fun BookshelfScreen(
                             collectionDisplayNames = emptyMap(),
                             onOpenBook = onOpenBook,
                             onBookLongPress = { bookForActionSheet = it },
+                            onEditMetadata = { bookForEditMetadata = it },
+                            onEditTxtBook = onEditTxtBook,
                             onMoveToCollection = { bookForMoveToCollection = it },
                             onRequestDelete = { bookPendingDeletion = it },
                         )
@@ -567,6 +587,7 @@ fun BookshelfScreen(
                     } else {
                         EmptyBookshelfState(
                             onImportLocal = launchNovelFilePicker,
+                            onCreateTxt = { showCreateTxtDialog = true },
                             onImportSamples = viewModel::importSampleBooks,
                         )
                     }
@@ -581,6 +602,8 @@ fun BookshelfScreen(
                         isGridMode = isGridMode,
                         onOpenBook = onOpenBook,
                         onBookLongPress = { bookForActionSheet = it },
+                        onEditMetadata = { bookForEditMetadata = it },
+                        onEditTxtBook = onEditTxtBook,
                         onMoveToCollection = { bookForMoveToCollection = it },
                         onRequestDeleteBook = { bookPendingDeletion = it },
                         onOpenCollection = { viewModel.openCollection(it.id) },
@@ -624,8 +647,85 @@ fun BookshelfScreen(
             item = targetItem,
             onDismiss = { bookForActionSheet = null },
             onOpen = { onOpenBook(targetItem.book) },
+            onEditMetadata = { bookForEditMetadata = targetItem.book },
+            onEditTxt = if (targetItem.book.format == BookFormat.TXT) {
+                { onEditTxtBook(targetItem.book) }
+            } else {
+                null
+            },
             onMoveToCollection = { bookForMoveToCollection = targetItem },
             onRequestDelete = { bookPendingDeletion = targetItem.book },
+        )
+    }
+
+    bookForEditMetadata?.let { targetBook ->
+        EditBookMetadataDialog(
+            book = targetBook,
+            onDismiss = { bookForEditMetadata = null },
+            onConfirm = { newTitle, newAuthor ->
+                bookForEditMetadata = null
+                viewModel.updateBookMetadata(targetBook.id, newTitle, newAuthor)
+            },
+        )
+    }
+
+    if (showNovelActionSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showNovelActionSheet = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 24.dp),
+            ) {
+                Text(
+                    text = "添加或新建小说",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                )
+                HorizontalDivider()
+                ListItem(
+                    headlineContent = { Text("导入本地 TXT / EPUB") },
+                    supportingContent = { Text("从手机存储挑选电子书，支持智能分章与插图") },
+                    leadingContent = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable {
+                        showNovelActionSheet = false
+                        launchNovelFilePicker()
+                    },
+                )
+                ListItem(
+                    headlineContent = { Text("新建 TXT 书籍") },
+                    supportingContent = { Text("在墨阅内直接创建并编辑本地 TXT 文档") },
+                    leadingContent = { Icon(Icons.Rounded.EditNote, contentDescription = null) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable {
+                        showNovelActionSheet = false
+                        showCreateTxtDialog = true
+                    },
+                )
+            }
+        }
+    }
+
+    if (showCreateTxtDialog) {
+        CreateTxtBookDialog(
+            onDismiss = { showCreateTxtDialog = false },
+            onCreate = { title, author, chapterTitle, body, openEditor ->
+                showCreateTxtDialog = false
+                viewModel.createTxtBook(
+                    title = title,
+                    author = author,
+                    initialChapterTitle = chapterTitle,
+                    initialBody = body,
+                    onCreated = { created ->
+                        if (openEditor) {
+                            onEditTxtBook(created)
+                        }
+                    },
+                )
+            },
         )
     }
 
@@ -797,6 +897,8 @@ private fun MainShelfContent(
     isGridMode: Boolean,
     onOpenBook: (Book) -> Unit,
     onBookLongPress: (BookshelfBookItem) -> Unit,
+    onEditMetadata: (Book) -> Unit,
+    onEditTxtBook: (Book) -> Unit,
     onMoveToCollection: (BookshelfBookItem) -> Unit,
     onRequestDeleteBook: (Book) -> Unit,
     onOpenCollection: (BookCollection) -> Unit,
@@ -876,6 +978,12 @@ private fun MainShelfContent(
                         BookshelfBookCard(
                             item = entry.item,
                             onOpen = { onOpenBook(entry.item.book) },
+                            onEditMetadata = { onEditMetadata(entry.item.book) },
+                            onEditTxt = if (entry.item.book.format == BookFormat.TXT) {
+                                { onEditTxtBook(entry.item.book) }
+                            } else {
+                                null
+                            },
                             onMoveToCollection = { onMoveToCollection(entry.item) },
                             onRequestDelete = { onRequestDeleteBook(entry.item.book) },
                         )
@@ -894,6 +1002,8 @@ private fun BooksFlatContent(
     collectionDisplayNames: Map<String, String>,
     onOpenBook: (Book) -> Unit,
     onBookLongPress: (BookshelfBookItem) -> Unit,
+    onEditMetadata: (Book) -> Unit,
+    onEditTxtBook: (Book) -> Unit,
     onMoveToCollection: (BookshelfBookItem) -> Unit,
     onRequestDelete: (Book) -> Unit,
 ) {
@@ -944,6 +1054,12 @@ private fun BooksFlatContent(
                     item = item,
                     collectionTag = tag,
                     onOpen = { onOpenBook(item.book) },
+                    onEditMetadata = { onEditMetadata(item.book) },
+                    onEditTxt = if (item.book.format == BookFormat.TXT) {
+                        { onEditTxtBook(item.book) }
+                    } else {
+                        null
+                    },
                     onMoveToCollection = { onMoveToCollection(item) },
                     onRequestDelete = { onRequestDelete(item.book) },
                 )
@@ -1037,6 +1153,7 @@ private fun EmptyCollectionState(
 @Composable
 private fun EmptyBookshelfState(
     onImportLocal: () -> Unit,
+    onCreateTxt: () -> Unit,
     onImportSamples: () -> Unit,
 ) {
     Box(
@@ -1096,6 +1213,16 @@ private fun EmptyBookshelfState(
                     Icon(Icons.Rounded.FolderOpen, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("导入本地 TXT / EPUB")
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onCreateTxt,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(Icons.Rounded.EditNote, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("新建 TXT 书籍")
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 OutlinedButton(

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FolderDelete
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MoreVert
@@ -314,6 +315,8 @@ internal fun BookshelfBookCard(
     item: BookshelfBookItem,
     collectionTag: String? = null,
     onOpen: () -> Unit,
+    onEditMetadata: () -> Unit,
+    onEditTxt: (() -> Unit)? = null,
     onMoveToCollection: () -> Unit,
     onRequestDelete: () -> Unit,
 ) {
@@ -394,10 +397,23 @@ internal fun BookshelfBookCard(
                         BookCardOverflowMenu(
                             expanded = menuExpanded,
                             inCollection = book.collectionId != null,
+                            isTxtBook = book.format == BookFormat.TXT,
                             onDismiss = { menuExpanded = false },
                             onOpen = {
                                 menuExpanded = false
                                 onOpen()
+                            },
+                            onEditMetadata = {
+                                menuExpanded = false
+                                onEditMetadata()
+                            },
+                            onEditTxt = if (book.format == BookFormat.TXT && onEditTxt != null) {
+                                {
+                                    menuExpanded = false
+                                    onEditTxt()
+                                }
+                            } else {
+                                null
                             },
                             onMoveToCollection = {
                                 menuExpanded = false
@@ -833,8 +849,11 @@ private fun BookCoverArtwork(
 private fun BookCardOverflowMenu(
     expanded: Boolean,
     inCollection: Boolean,
+    isTxtBook: Boolean,
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
+    onEditMetadata: () -> Unit,
+    onEditTxt: (() -> Unit)?,
     onMoveToCollection: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -847,6 +866,18 @@ private fun BookCardOverflowMenu(
             leadingIcon = { Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null) },
             onClick = onOpen,
         )
+        DropdownMenuItem(
+            text = { Text("修改书名 / 作者") },
+            leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+            onClick = onEditMetadata,
+        )
+        if (isTxtBook && onEditTxt != null) {
+            DropdownMenuItem(
+                text = { Text("编辑 TXT 内容") },
+                leadingIcon = { Icon(Icons.Rounded.EditNote, contentDescription = null) },
+                onClick = onEditTxt,
+            )
+        }
         DropdownMenuItem(
             text = { Text(if (inCollection) "更换或移出书集" else "移入书集") },
             leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null) },

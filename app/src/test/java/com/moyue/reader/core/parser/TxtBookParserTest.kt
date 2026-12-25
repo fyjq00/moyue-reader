@@ -146,4 +146,60 @@ class TxtBookParserTest {
         assertEquals(0, result.chapters.size)
         assertEquals(0L, result.totalCharCount)
     }
+
+    @Test
+    fun parse_wenku8BracketTitle_sniffsTitleAndGroupsVolumes() {
+        val novel = """
+            ★☆★☆★☆轻小说文库(Www.WenKu8.CN)☆★☆★☆★
+
+            <神曲奏界 红>
+            著：榊一郎
+
+            第一卷 任性绯红 PROLOGUE
+            　　故事由此展开。
+
+            第一卷 任性绯红 ACT1 FIRST JOB
+            　　委托开始了。
+
+            第一卷 任性绯红 插图
+
+            第二卷 浪漫绯红 PROLOGUE
+            　　新的篇章。
+        """.trimIndent()
+
+        val sourceFile = tempFolder.newFile("271.txt")
+        sourceFile.writeText(novel, Charsets.UTF_8)
+
+        val outputDir = tempFolder.newFolder("out_wenku8")
+        val result = parser.parse(sourceFile, outputDir)
+
+        assertEquals("神曲奏界 红", result.title)
+        assertEquals("榊一郎", result.author)
+        assertEquals(3, result.chapters.size)
+        assertEquals("第一卷 任性绯红", result.chapters[0].volumeTitle)
+        assertEquals("PROLOGUE", result.chapters[0].title)
+        assertEquals("第一卷 任性绯红", result.chapters[1].volumeTitle)
+        assertEquals("ACT1 FIRST JOB", result.chapters[1].title)
+        assertEquals("第二卷 浪漫绯红", result.chapters[2].volumeTitle)
+        assertEquals("PROLOGUE", result.chapters[2].title)
+    }
+
+    @Test
+    fun parse_bracketWatermarkLine_isNotMistakenAsBookTitle() {
+        val novel = """
+            <轻小说文库>
+            《真正书名》
+
+            第一章 开端
+            　　正文。
+        """.trimIndent()
+
+        val sourceFile = tempFolder.newFile("999.txt")
+        sourceFile.writeText(novel, Charsets.UTF_8)
+
+        val outputDir = tempFolder.newFolder("out_watermark")
+        val result = parser.parse(sourceFile, outputDir)
+
+        assertEquals("真正书名", result.title)
+    }
 }

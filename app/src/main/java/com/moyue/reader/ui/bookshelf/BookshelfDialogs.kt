@@ -14,9 +14,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderDelete
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -399,6 +402,8 @@ internal fun BookActionsBottomSheet(
     item: BookshelfBookItem,
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
+    onEditMetadata: () -> Unit,
+    onEditTxt: (() -> Unit)? = null,
     onMoveToCollection: () -> Unit,
     onRequestDelete: () -> Unit,
 ) {
@@ -444,6 +449,32 @@ internal fun BookActionsBottomSheet(
                     onOpen()
                 },
             )
+            ListItem(
+                headlineContent = { Text("修改书名 / 作者") },
+                supportingContent = { Text("仅修改书架信息，不改动原书籍文件") },
+                leadingContent = {
+                    Icon(Icons.Rounded.Edit, contentDescription = null)
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onEditMetadata()
+                },
+            )
+            if (onEditTxt != null) {
+                ListItem(
+                    headlineContent = { Text("编辑 TXT 内容") },
+                    supportingContent = { Text("修改章节正文、增删章节或导出 TXT") },
+                    leadingContent = {
+                        Icon(Icons.Rounded.EditNote, contentDescription = null)
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable {
+                        onDismiss()
+                        onEditTxt()
+                    },
+                )
+            }
             ListItem(
                 headlineContent = {
                     Text(if (book.collectionId == null) "移入书集" else "更换或移出书集")
@@ -569,4 +600,181 @@ internal fun CollectionActionsBottomSheet(
             )
         }
     }
+}
+
+@Composable
+internal fun EditBookMetadataDialog(
+    book: Book,
+    onDismiss: () -> Unit,
+    onConfirm: (title: String, author: String) -> Unit,
+) {
+    var title by remember(book.id, book.title) { mutableStateOf(book.title) }
+    var author by remember(book.id, book.author) {
+        mutableStateOf(if (book.author == "未知作者") "" else book.author)
+    }
+    val trimmedTitle = title.trim()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("修改书名与作者") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "此修改仅保存在墨阅书架数据库中，不会修改手机上的原始书籍文件。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { if (it.length <= 120) title = it },
+                    label = { Text("书名") },
+                    placeholder = { Text("请输入书名") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = author,
+                    onValueChange = { if (it.length <= 80) author = it },
+                    label = { Text("作者") },
+                    placeholder = { Text("留空则显示「未知作者」") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (trimmedTitle.isNotEmpty()) {
+                                onConfirm(trimmedTitle, author.trim().ifBlank { "未知作者" })
+                            }
+                        },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onConfirm(trimmedTitle, author.trim().ifBlank { "未知作者" })
+                },
+                enabled = trimmedTitle.isNotEmpty(),
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+@Composable
+internal fun CreateTxtBookDialog(
+    onDismiss: () -> Unit,
+    onCreate: (
+        title: String,
+        author: String,
+        initialChapterTitle: String,
+        initialBody: String,
+        openEditorAfterCreate: Boolean,
+    ) -> Unit,
+) {
+    var title by remember { mutableStateOf("") }
+    var author by remember { mutableStateOf("") }
+    var chapterTitle by remember { mutableStateOf("第一章") }
+    var body by remember { mutableStateOf("") }
+    var openEditor by remember { mutableStateOf(true) }
+
+    val trimmedTitle = title.trim()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新建 TXT 书籍") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { if (it.length <= 120) title = it },
+                    label = { Text("书名 *") },
+                    placeholder = { Text("例如：我的随笔、新建小说") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = author,
+                    onValueChange = { if (it.length <= 80) author = it },
+                    label = { Text("作者（可选）") },
+                    placeholder = { Text("留空则显示「未知作者」") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = chapterTitle,
+                    onValueChange = { if (it.length <= 80) chapterTitle = it },
+                    label = { Text("起始章节标题") },
+                    placeholder = { Text("例如：第一章 开端") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    label = { Text("初始正文（可选）") },
+                    placeholder = { Text("可先留空，创建后在编辑器中继续写作…") },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { openEditor = !openEditor }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "创建后立即进入 TXT 编辑器",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = openEditor,
+                        onCheckedChange = { openEditor = it },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onCreate(
+                        trimmedTitle,
+                        author.trim().ifBlank { "未知作者" },
+                        chapterTitle.trim().ifBlank { "第一章" },
+                        body,
+                        openEditor,
+                    )
+                },
+                enabled = trimmedTitle.isNotEmpty(),
+            ) {
+                Text("创建")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
 }

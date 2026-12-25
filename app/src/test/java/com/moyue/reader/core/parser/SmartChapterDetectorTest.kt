@@ -277,5 +277,83 @@ class SmartChapterDetectorTest {
         assertTrue(chapters[0].content.contains("第九章送到，马上第十更！www.gebiqu.com"))
         assertTrue(chapters[0].content.contains("第二章送到，希望明天闺女麻醉科会诊顺利！"))
     }
+
+    @Test
+    fun detect_wenku8LightNovelCombinedVolumeHeaders_groupsByVolumeAndSkipsEmptyIllustrationMarkers() {
+        val text = """
+            ★☆★☆★☆轻小说文库(Www.WenKu8.CN)☆★☆★☆★
+
+            <神曲奏界 红>
+
+            第一卷 任性绯红 PROLOGUE
+            　　这是第一卷的序章内容。
+
+            第一卷 任性绯红 ACT1 FIRST JOB
+            　　塔塔拉·佛隆接下了第一份委托。
+
+            第一卷 任性绯红 ACT4 KNOCKS！
+            　　带有感叹号的英文副标题也不应被误杀。
+
+            第一卷 任性绯红 EPILOGUE
+            　　事件暂告一段落。
+
+            第一卷 任性绯红 后记
+            　　作者后记说明。
+
+            第一卷 任性绯红 插图
+
+            第二卷 浪漫绯红 PROLOGUE
+            　　第二卷序幕开启。
+
+            第二卷 浪漫绯红 ACT 1 “SLAUGHTER”
+            　　新危机降临。
+
+            第八卷 追击绯红 SKETCH01 PERFORMANCE CRIMSON
+            　　短篇素描开始。
+
+            第八卷 追击绯红 EOILOGUE
+            　　哪怕源文本把 EPILOGUE 拼成 EOILOGUE 也能归入同一卷。
+        """.trimIndent()
+
+        val chapters = SmartChapterDetector.detect(text)
+        assertEquals(
+            listOf(
+                "第一卷 任性绯红" to "PROLOGUE",
+                "第一卷 任性绯红" to "ACT1 FIRST JOB",
+                "第一卷 任性绯红" to "ACT4 KNOCKS！",
+                "第一卷 任性绯红" to "EPILOGUE",
+                "第一卷 任性绯红" to "后记",
+                "第二卷 浪漫绯红" to "PROLOGUE",
+                "第二卷 浪漫绯红" to "ACT 1 “SLAUGHTER”",
+                "第八卷 追击绯红" to "SKETCH01 PERFORMANCE CRIMSON",
+                "第八卷 追击绯红" to "EOILOGUE",
+            ),
+            chapters.map { it.volumeTitle to it.title },
+        )
+    }
+
+    @Test
+    fun detect_repeatedVolumePrefixCustomSubtitles_groupsUnderSingleVolume() {
+        val text = """
+            第三卷 幽影之城 序幕·黄昏
+            　　黄昏降临在古老的塔楼上。
+
+            第三卷 幽影之城 幕间·钟声
+            　　远处的钟声回荡。
+
+            第三卷 幽影之城 终幕·黎明
+            　　晨光刺破迷雾。
+        """.trimIndent()
+
+        val chapters = SmartChapterDetector.detect(text)
+        assertEquals(
+            listOf(
+                "第三卷 幽影之城" to "序幕·黄昏",
+                "第三卷 幽影之城" to "幕间·钟声",
+                "第三卷 幽影之城" to "终幕·黎明",
+            ),
+            chapters.map { it.volumeTitle to it.title },
+        )
+    }
 }
 
