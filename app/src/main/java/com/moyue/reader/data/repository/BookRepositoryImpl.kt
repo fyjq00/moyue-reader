@@ -10,6 +10,7 @@ import com.moyue.reader.core.comic.ComicFormatDetector
 import com.moyue.reader.core.comic.ComicManifest
 import com.moyue.reader.core.comic.ComicManifestStore
 import com.moyue.reader.core.parser.BookParser
+import com.moyue.reader.core.parser.EpubImageMarkup
 import com.moyue.reader.core.search.BookSearchEngine
 import com.moyue.reader.core.storage.BookContentStore
 import com.moyue.reader.data.local.MoYueDatabase
@@ -528,6 +529,70 @@ class BookRepositoryImpl(
 
             evictBookFromCache(bookId)
             database.chapterDao().getByBookId(bookId).map { it.toDomain() }
+        }
+
+    override suspend fun upgradeEpubImagesIfNeeded(bookId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val bookEntity = database.bookDao().getById(bookId) ?: return@withContext false
+            if (bookEntity.format != BookFormat.EPUB.name) return@withContext false
+
+            val sourceFile = File(bookEntity.sourceFilePath)
+            if (!sourceFile.exists() || !sourceFile.isFile) return@withContext false
+
+            val bookDir = File(bookEntity.contentFilePath).parentFile
+                ?: File(context.filesDir, "books/$bookId")
+            val markerFile = File(bookDir, EpubImageMarkup.EPUB_IMAGE_VERSION_MARKER)
+            if (markerFile.exists()) return@withContext false
+
+            val oldChapters = database.chapterDao().getByBookId(bookId)
+            val oldCurrent = oldChapters.getOrNull(bookEntity.currentChapterIndex)
+
+            val parsed = bookParser.parse(sourceFile, bookDir, null)
+            val newChapterEntities = parsed.chapters.map { it.toEntity(bookId) }
+
+            val mappedChapterIndex = when {
+                newChapterEntities.isEmpty() -> 0
+                oldCurrent == null -> bookEntity.currentChapterIndex.coerceIn(0, newChapterEntities.lastIndex)
+                else -> {
+                    val byHref = if (!oldCurrent.href.isNullOrBlank()) {
+                        newChapterEntities.indexOfFirst { it.href == oldCurrent.href }
+                    } else {
+                        -1
+                    }
+                    when {
+                        byHref >= 0 -> byHref
+                        else -> {
+                            val byTitle = newChapterEntities.indexOfFirst { it.title == oldCurrent.title }
+                            if (byTitle >= 0) byTitle else bookEntity.currentChapterIndex.coerceIn(0, newChapterEntities.lastIndex)
+                        }
+                    }
+                }
+            }
+            val newChapterCharCount = newChapterEntities.getOrNull(mappedChapterIndex)?.charCount ?: 0
+            val mappedOffset = bookEntity.currentCharOffset.coerceIn(0, newChapterCharCount)
+
+            database.withTransaction {
+                database.bookDao().updateChapterMetadata(
+                    bookId = bookId,
+                    totalChapters = newChapterEntities.size,
+                    totalCharCount = parsed.totalCharCount,
+                    customChapterRegex = null,
+                )
+                if (mappedChapterIndex != bookEntity.currentChapterIndex ||
+                    mappedOffset != bookEntity.currentCharOffset
+                ) {
+                    database.bookDao().updateReadingProgress(
+                        bookId = bookId,
+                        chapterIndex = mappedChapterIndex,
+                        charOffset = mappedOffset,
+                        lastReadTime = bookEntity.lastReadTime,
+                    )
+                }
+                database.chapterDao().replaceBookChapters(bookId, newChapterEntities)
+            }
+
+            evictBookFromCache(bookId)
+            true
         }
 
     override suspend fun deleteBook(bookId: String) {

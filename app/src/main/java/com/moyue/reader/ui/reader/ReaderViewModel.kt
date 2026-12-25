@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.moyue.reader.core.chinese.ChineseConverter
+import com.moyue.reader.core.parser.EpubImageMarkup
 import com.moyue.reader.data.local.ReaderPreferencesStore
 import com.moyue.reader.domain.model.Book
 import com.moyue.reader.domain.model.BookFormat
@@ -35,6 +36,7 @@ data class ParagraphItem(
     val startCharOffset: Int,
     val endCharOffset: Int,
     val text: String,
+    val imageRef: EpubImageMarkup.InlineImageRef? = null,
 )
 
 data class DisplayChapterTocItem(
@@ -156,8 +158,16 @@ class ReaderViewModel(
     private var cachedDisplayBookmarks: List<Bookmark> = emptyList()
     private var deferredJump: DeferredJump? = null
 
+    private var epubUpgradeAttempted = false
+
     init {
-        observeBookData()
+        viewModelScope.launch {
+            if (!epubUpgradeAttempted) {
+                epubUpgradeAttempted = true
+                runCatching { bookRepository.upgradeEpubImagesIfNeeded(bookId) }
+            }
+            observeBookData()
+        }
     }
 
     private fun observeBookData() {
@@ -1298,7 +1308,11 @@ class ReaderViewModel(
         val offset = state.currentCharOffset
         val targetParagraph = state.bodyParagraphs.firstOrNull { it.endCharOffset >= offset }
             ?: state.bodyParagraphs.firstOrNull()
-        val rawExcerpt = targetParagraph?.text?.trim().orEmpty().ifEmpty { chapter.title }
+        val rawExcerpt = if (targetParagraph?.imageRef != null) {
+            "[插图] ${chapter.title}"
+        } else {
+            EpubImageMarkup.stripImageMarkers(targetParagraph?.text?.trim().orEmpty()).ifEmpty { chapter.title }
+        }
         val excerpt = if (rawExcerpt.length > 72) {
             rawExcerpt.take(72) + "…"
         } else {
@@ -1413,12 +1427,16 @@ class ReaderViewModel(
         }
 
         val formattedParagraphs = bodySlice.mapIndexed { idx, para ->
-            val converted = if (convertToSimplified) {
-                chineseConverter.toSimplified(para.text)
+            if (para.imageRef != null) {
+                para.copy(index = idx)
             } else {
-                para.text
+                val converted = if (convertToSimplified) {
+                    chineseConverter.toSimplified(para.text)
+                } else {
+                    para.text
+                }
+                para.copy(index = idx, text = converted)
             }
-            para.copy(index = idx, text = converted)
         }
 
         return FormattedChapter(
@@ -1439,12 +1457,14 @@ class ReaderViewModel(
             val lineEnd = if (newlineIdx >= 0) newlineIdx else length
             val rawLine = content.substring(lineStart, lineEnd).trimEnd('\r')
             if (rawLine.isNotBlank()) {
+                val imgRef = EpubImageMarkup.parseLine(rawLine.trim())
                 items.add(
                     ParagraphItem(
                         index = idx++,
                         startCharOffset = lineStart,
                         endCharOffset = lineEnd,
-                        text = rawLine,
+                        text = if (imgRef != null) "" else rawLine,
+                        imageRef = imgRef,
                     ),
                 )
             }

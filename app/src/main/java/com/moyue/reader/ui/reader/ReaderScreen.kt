@@ -9,10 +9,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -59,6 +62,7 @@ import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UnfoldLess
 import androidx.compose.material.icons.rounded.UnfoldMore
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -92,6 +96,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -101,8 +106,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
@@ -117,6 +125,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.moyue.reader.core.chinese.ChineseConverter
+import com.moyue.reader.core.parser.EpubImageMarkup
+import com.moyue.reader.core.parser.EpubInlineImageLoader
 import com.moyue.reader.domain.model.BookFormat
 import com.moyue.reader.domain.model.Bookmark
 import com.moyue.reader.domain.model.ReaderTheme
@@ -154,6 +164,17 @@ fun ReaderScreen(
     var showControls by remember { mutableStateOf(false) }
     var activeSheet by remember { mutableStateOf<ReaderSheetType?>(null) }
     var showReparseDialog by remember { mutableStateOf(false) }
+    var fullscreenImageRef by remember { mutableStateOf<EpubImageMarkup.InlineImageRef?>(null) }
+
+    val epubSourcePath = uiState.book?.takeIf { it.format == BookFormat.EPUB }?.sourceFilePath.orEmpty()
+    val imageLoader = remember(epubSourcePath) {
+        if (epubSourcePath.isNotBlank()) EpubInlineImageLoader(epubSourcePath) else null
+    }
+    DisposableEffect(imageLoader) {
+        onDispose {
+            imageLoader?.close()
+        }
+    }
 
     var displayPageIndex by remember { mutableIntStateOf(0) }
     var totalPages by remember { mutableIntStateOf(1) }
@@ -257,6 +278,8 @@ fun ReaderScreen(
                                 uiState = uiState,
                                 palette = palette,
                                 chineseConverter = chineseConverter,
+                                imageLoader = imageLoader,
+                                onOpenFullscreenImage = { fullscreenImageRef = it },
                                 showControls = showControls,
                                 onToggleControls = { showControls = it },
                                 onPreviousChapter = { landOnLastPage ->
@@ -277,6 +300,8 @@ fun ReaderScreen(
                                 uiState = uiState,
                                 palette = palette,
                                 chineseConverter = chineseConverter,
+                                imageLoader = imageLoader,
+                                onOpenFullscreenImage = { fullscreenImageRef = it },
                                 onToggleControls = { showControls = !showControls },
                                 onConsumePendingScroll = viewModel::consumePendingScroll,
                                 onConsumeScrollPrepend = viewModel::consumeScrollPrepend,
@@ -619,6 +644,16 @@ fun ReaderScreen(
             },
         )
     }
+
+    fullscreenImageRef?.let { targetImg ->
+        if (imageLoader != null) {
+            FullScreenEpubImageLightbox(
+                imageRef = targetImg,
+                imageLoader = imageLoader,
+                onDismiss = { fullscreenImageRef = null },
+            )
+        }
+    }
 }
 
 @Composable
@@ -626,6 +661,8 @@ private fun PagedReaderContent(
     uiState: ReaderUiState,
     palette: ReaderThemePalette,
     chineseConverter: ChineseConverter,
+    imageLoader: EpubInlineImageLoader?,
+    onOpenFullscreenImage: (EpubImageMarkup.InlineImageRef) -> Unit,
     showControls: Boolean,
     onToggleControls: (Boolean) -> Unit,
     onPreviousChapter: (landOnLastPage: Boolean) -> Unit,
@@ -1135,6 +1172,8 @@ private fun PagedReaderContent(
                                 bodyStyle = bodyStyle,
                                 palette = palette,
                                 chineseConverter = chineseConverter,
+                                imageLoader = imageLoader,
+                                onOpenFullscreenImage = onOpenFullscreenImage,
                             )
                         } else {
                             Box(
@@ -1167,6 +1206,8 @@ private fun PagedReaderContent(
                                 bodyStyle = bodyStyle,
                                 palette = palette,
                                 chineseConverter = chineseConverter,
+                                imageLoader = imageLoader,
+                                onOpenFullscreenImage = onOpenFullscreenImage,
                             )
                         } else {
                             Box(
@@ -1197,6 +1238,8 @@ private fun PagedReaderContent(
                             bodyStyle = bodyStyle,
                             palette = palette,
                             chineseConverter = chineseConverter,
+                            imageLoader = imageLoader,
+                            onOpenFullscreenImage = onOpenFullscreenImage,
                         )
                     }
                 }
@@ -1220,7 +1263,10 @@ private fun ReaderPageContent(
     bodyStyle: TextStyle,
     palette: ReaderThemePalette,
     chineseConverter: ChineseConverter,
+    imageLoader: EpubInlineImageLoader?,
+    onOpenFullscreenImage: (EpubImageMarkup.InlineImageRef) -> Unit,
 ) {
+    val density = LocalDensity.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1259,32 +1305,47 @@ private fun ReaderPageContent(
         }
 
         page.slices.forEachIndexed { sliceIndex, slice ->
-            val annotated = remember(
-                slice.text,
-                highlightKeyword,
-                crossScriptSearch,
-                effectiveSimplified,
-                palette,
-            ) {
-                buildHighlightedParagraph(
-                    text = slice.text,
-                    firstLineIndent = false,
-                    highlightKeyword = highlightKeyword,
-                    crossScript = crossScriptSearch,
-                    chineseConverter = chineseConverter,
-                    highlightBg = palette.highlightBackground,
-                    highlightText = palette.highlightText,
-                    isTextAlreadySimplified = effectiveSimplified,
+            val addBottomSpacing = slice.isLastLineOfParagraph && sliceIndex < page.slices.lastIndex
+            val sliceImg = slice.imageRef
+            if (sliceImg != null) {
+                val heightDp = with(density) { slice.imageHeightPx.coerceAtLeast(120).toDp() }
+                EpubInlineImageBlock(
+                    imageRef = sliceImg,
+                    imageLoader = imageLoader,
+                    palette = palette,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(heightDp)
+                        .padding(bottom = if (addBottomSpacing) paragraphSpacingDp.dp else 0.dp),
+                    onZoomClick = { onOpenFullscreenImage(sliceImg) },
+                )
+            } else {
+                val annotated = remember(
+                    slice.text,
+                    highlightKeyword,
+                    crossScriptSearch,
+                    effectiveSimplified,
+                    palette,
+                ) {
+                    buildHighlightedParagraph(
+                        text = slice.text,
+                        firstLineIndent = false,
+                        highlightKeyword = highlightKeyword,
+                        crossScript = crossScriptSearch,
+                        chineseConverter = chineseConverter,
+                        highlightBg = palette.highlightBackground,
+                        highlightText = palette.highlightText,
+                        isTextAlreadySimplified = effectiveSimplified,
+                    )
+                }
+                Text(
+                    text = annotated,
+                    style = bodyStyle,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = if (addBottomSpacing) paragraphSpacingDp.dp else 0.dp),
                 )
             }
-            val addBottomSpacing = slice.isLastLineOfParagraph && sliceIndex < page.slices.lastIndex
-            Text(
-                text = annotated,
-                style = bodyStyle,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = if (addBottomSpacing) paragraphSpacingDp.dp else 0.dp),
-            )
         }
     }
 }
@@ -1364,6 +1425,8 @@ private fun ScrollReaderContent(
     uiState: ReaderUiState,
     palette: ReaderThemePalette,
     chineseConverter: ChineseConverter,
+    imageLoader: EpubInlineImageLoader?,
+    onOpenFullscreenImage: (EpubImageMarkup.InlineImageRef) -> Unit,
     onToggleControls: () -> Unit,
     onConsumePendingScroll: (Long) -> Unit,
     onConsumeScrollPrepend: (Long) -> Unit,
@@ -1678,6 +1741,8 @@ private fun ScrollReaderContent(
                             paragraphSpacingDp = uiState.settings.paragraphSpacingDp,
                             palette = palette,
                             chineseConverter = chineseConverter,
+                            imageLoader = imageLoader,
+                            onOpenFullscreenImage = onOpenFullscreenImage,
                         )
                     }
                 }
@@ -1758,7 +1823,25 @@ private fun ScrollParagraphItem(
     paragraphSpacingDp: Float,
     palette: ReaderThemePalette,
     chineseConverter: ChineseConverter,
+    imageLoader: EpubInlineImageLoader?,
+    onOpenFullscreenImage: (EpubImageMarkup.InlineImageRef) -> Unit,
 ) {
+    val imgRef = paragraph.imageRef
+    if (imgRef != null) {
+        EpubInlineImageBlock(
+            imageRef = imgRef,
+            imageLoader = imageLoader,
+            palette = palette,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(imgRef.aspectRatio)
+                .padding(bottom = (paragraphSpacingDp + 6f).dp),
+            onZoomClick = { onOpenFullscreenImage(imgRef) },
+            tapWholeImageToZoom = true,
+        )
+        return
+    }
+
     val annotated = remember(
         paragraph.text,
         firstLineIndent,
@@ -1788,6 +1871,169 @@ private fun ScrollParagraphItem(
             .fillMaxWidth()
             .padding(bottom = paragraphSpacingDp.dp),
     )
+}
+
+@Composable
+private fun EpubInlineImageBlock(
+    imageRef: EpubImageMarkup.InlineImageRef,
+    imageLoader: EpubInlineImageLoader?,
+    palette: ReaderThemePalette,
+    modifier: Modifier = Modifier,
+    onZoomClick: () -> Unit,
+    tapWholeImageToZoom: Boolean = false,
+) {
+    val bitmapState by produceState<android.graphics.Bitmap?>(
+        initialValue = null,
+        key1 = imageRef.zipEntryPath,
+        key2 = imageLoader,
+    ) {
+        value = imageLoader?.loadBitmap(
+            zipEntryPath = imageRef.zipEntryPath,
+            maxWidthPx = 1440,
+            maxHeightPx = 2200,
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(4.dp))
+            .let { base ->
+                if (tapWholeImageToZoom) base.clickable(onClick = onZoomClick) else base
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmapState
+        if (bmp != null && !bmp.isRecycled) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "插图",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+            )
+            // Subtle bottom-right zoom trigger so page-turn tap zones stay unobstructed in Paged mode
+            Surface(
+                color = Color.Black.copy(alpha = 0.42f),
+                shape = CircleShape,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .size(30.dp)
+                    .clickable(onClick = onZoomClick),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.ZoomIn,
+                        contentDescription = "放大查看插图",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.surface.copy(alpha = 0.5f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    color = palette.accent,
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.dp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullScreenEpubImageLightbox(
+    imageRef: EpubImageMarkup.InlineImageRef,
+    imageLoader: EpubInlineImageLoader,
+    onDismiss: () -> Unit,
+) {
+    BackHandler(onBack = onDismiss)
+
+    val bitmapState by produceState<android.graphics.Bitmap?>(
+        initialValue = null,
+        key1 = imageRef.zipEntryPath,
+    ) {
+        value = imageLoader.loadBitmap(
+            zipEntryPath = imageRef.zipEntryPath,
+            maxWidthPx = 2160,
+            maxHeightPx = 3000,
+        )
+    }
+
+    var scale by remember(imageRef.zipEntryPath) { mutableFloatStateOf(1f) }
+    var offset by remember(imageRef.zipEntryPath) { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.96f))
+            .pointerInput(imageRef.zipEntryPath) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1.05f) {
+                            scale = 1f
+                            offset = androidx.compose.ui.geometry.Offset.Zero
+                        } else {
+                            scale = 2.5f
+                        }
+                    },
+                    onTap = {
+                        if (scale <= 1.05f) onDismiss()
+                    },
+                )
+            }
+            .pointerInput(imageRef.zipEntryPath) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                    scale = nextScale
+                    offset = if (nextScale > 1f) {
+                        offset + pan
+                    } else {
+                        androidx.compose.ui.geometry.Offset.Zero
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmapState
+        if (bmp != null && !bmp.isRecycled) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "插图预览",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
+            )
+        } else {
+            CircularProgressIndicator(color = Color.White)
+        }
+
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(12.dp)
+                .background(Color.Black.copy(alpha = 0.5f), CircleShape),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "关闭大图",
+                tint = Color.White,
+            )
+        }
+    }
 }
 
 @Composable

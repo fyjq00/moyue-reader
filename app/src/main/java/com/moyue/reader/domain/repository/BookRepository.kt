@@ -69,6 +69,8 @@ interface BookRepository {
 
     suspend fun reparseTxtChapters(bookId: String, customRegex: String?): List<Chapter>
 
+    suspend fun upgradeEpubImagesIfNeeded(bookId: String): Boolean
+
     suspend fun deleteBook(bookId: String)
 
     fun observeBookmarks(bookId: String): Flow<List<Bookmark>>

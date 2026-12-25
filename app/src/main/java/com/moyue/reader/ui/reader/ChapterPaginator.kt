@@ -4,6 +4,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Constraints
+import com.moyue.reader.core.parser.EpubImageMarkup
 import kotlin.math.ceil
 
 data class PageParagraphSlice(
@@ -13,6 +14,8 @@ data class PageParagraphSlice(
     val endCharOffset: Int,
     val isFirstLineOfParagraph: Boolean,
     val isLastLineOfParagraph: Boolean,
+    val imageRef: EpubImageMarkup.InlineImageRef? = null,
+    val imageHeightPx: Int = 0,
 )
 
 data class ReaderPage(
@@ -187,15 +190,28 @@ object ChapterPaginator {
 
         if (contentWidthPx <= 0 || contentHeightPx <= 0) {
             val fallbackSlices = bodyParagraphs.map { para ->
-                val indentPrefix = if (firstLineIndent && !para.text.startsWith('\u3000')) "\u3000\u3000" else ""
-                PageParagraphSlice(
-                    paragraphIndex = para.index,
-                    text = indentPrefix + para.text,
-                    startCharOffset = para.startCharOffset,
-                    endCharOffset = para.endCharOffset,
-                    isFirstLineOfParagraph = true,
-                    isLastLineOfParagraph = true,
-                )
+                if (para.imageRef != null) {
+                    PageParagraphSlice(
+                        paragraphIndex = para.index,
+                        text = "",
+                        startCharOffset = para.startCharOffset,
+                        endCharOffset = para.endCharOffset,
+                        isFirstLineOfParagraph = true,
+                        isLastLineOfParagraph = true,
+                        imageRef = para.imageRef,
+                        imageHeightPx = 400,
+                    )
+                } else {
+                    val indentPrefix = if (firstLineIndent && !para.text.startsWith('\u3000')) "\u3000\u3000" else ""
+                    PageParagraphSlice(
+                        paragraphIndex = para.index,
+                        text = indentPrefix + para.text,
+                        startCharOffset = para.startCharOffset,
+                        endCharOffset = para.endCharOffset,
+                        isFirstLineOfParagraph = true,
+                        isLastLineOfParagraph = true,
+                    )
+                }
             }
             return listOf(
                 ReaderPage(
@@ -245,7 +261,64 @@ object ChapterPaginator {
             usedHeight = 0
         }
 
+        val isPureImageChapter = bodyParagraphs.isNotEmpty() && bodyParagraphs.all { it.imageRef != null }
+
         for (para in bodyParagraphs) {
+            val imageRef = para.imageRef
+            if (imageRef != null) {
+                // Calculate desired height from aspect ratio, clamped to fit cleanly inside page bounds
+                val naturalHeight = (contentWidthPx.toFloat() / imageRef.aspectRatio).toInt()
+                val availableOnFreshPage = (effectiveContentHeightPx - paragraphSpacingPx).coerceAtLeast(120)
+                val availableWithHeader = (effectiveContentHeightPx - measuredHeaderHeight - paragraphSpacingPx).coerceAtLeast(120)
+
+                val isFullPageArt = isPureImageChapter ||
+                    naturalHeight >= (effectiveContentHeightPx * 0.58f).toInt()
+
+                if (isFullPageArt) {
+                    // Start full-page illustration cleanly on its own page if text/image already sits on current page
+                    if (currentSlices.isNotEmpty()) {
+                        flushPage()
+                    }
+                    val maxH = if (currentPageShowHeader) availableWithHeader else availableOnFreshPage
+                    val allocH = naturalHeight.coerceIn(160, maxH)
+                    currentSlices.add(
+                        PageParagraphSlice(
+                            paragraphIndex = para.index,
+                            text = "",
+                            startCharOffset = para.startCharOffset,
+                            endCharOffset = para.endCharOffset,
+                            isFirstLineOfParagraph = true,
+                            isLastLineOfParagraph = true,
+                            imageRef = imageRef,
+                            imageHeightPx = allocH,
+                        ),
+                    )
+                    // Give each full-page illustration its own clean page
+                    flushPage()
+                } else {
+                    val allocH = naturalHeight.coerceIn(100, (availableOnFreshPage * 0.72f).toInt().coerceAtLeast(120))
+                    if ((currentSlices.isNotEmpty() || currentPageShowHeader) &&
+                        usedHeight + allocH > effectiveContentHeightPx
+                    ) {
+                        flushPage()
+                    }
+                    currentSlices.add(
+                        PageParagraphSlice(
+                            paragraphIndex = para.index,
+                            text = "",
+                            startCharOffset = para.startCharOffset,
+                            endCharOffset = para.endCharOffset,
+                            isFirstLineOfParagraph = true,
+                            isLastLineOfParagraph = true,
+                            imageRef = imageRef,
+                            imageHeightPx = allocH,
+                        ),
+                    )
+                    usedHeight += allocH + paragraphSpacingPx
+                }
+                continue
+            }
+
             val indentPrefix = if (firstLineIndent && !para.text.startsWith('\u3000')) "\u3000\u3000" else ""
             val fullParaText = indentPrefix + para.text
             if (fullParaText.isEmpty()) continue

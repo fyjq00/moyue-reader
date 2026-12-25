@@ -2,6 +2,7 @@ package com.moyue.reader.core.search
 
 import com.moyue.reader.core.chinese.ChineseConverter
 import com.moyue.reader.core.chinese.OpenCcChineseConverter
+import com.moyue.reader.core.parser.EpubImageMarkup
 import com.moyue.reader.core.storage.BookContentStore
 import com.moyue.reader.domain.model.Chapter
 import com.moyue.reader.domain.model.SearchMatch
@@ -644,6 +645,16 @@ class DefaultBookSearchEngine(
             if (matchStart < 0) break
             val matchEnd = matchStart + needle.length
 
+            // Skip matches that fall inside an inline EPUB image marker (`\uFFF9MOYUE_IMG|...\uFFFB`)
+            val markerOpen = matchText.lastIndexOf(EpubImageMarkup.MARKER_OPEN, matchStart)
+            if (markerOpen >= 0) {
+                val markerClose = matchText.indexOf(EpubImageMarkup.MARKER_CLOSE, markerOpen)
+                if (markerClose < 0 || matchStart <= markerClose) {
+                    searchFrom = if (markerClose >= 0) markerClose + 1 else matchText.length
+                    continue
+                }
+            }
+
             val localDisplayStart: Int
             val localDisplayEnd: Int
             if (sameLengthMapping) {
@@ -772,12 +783,27 @@ class DefaultBookSearchEngine(
         var prevWasSpace = false
         var cleanMatchStart = -1
         var cleanMatchEnd = -1
+        var insideMarker = false
 
         for (i in windowStart until windowEnd) {
             if (i == safeStart) {
                 cleanMatchStart = cleaned.length
             }
             val ch = text[i]
+            if (ch == EpubImageMarkup.MARKER_OPEN) {
+                insideMarker = true
+                continue
+            }
+            if (insideMarker) {
+                if (ch == EpubImageMarkup.MARKER_CLOSE) {
+                    insideMarker = false
+                    if (!prevWasSpace && cleaned.isNotEmpty()) {
+                        cleaned.append(' ')
+                        prevWasSpace = true
+                    }
+                }
+                continue
+            }
             val isCollapsibleSpace = ch == '\n' || ch == '\r' || ch == '\t' || ch == ' '
             if (isCollapsibleSpace) {
                 if (!prevWasSpace) {

@@ -163,6 +163,9 @@ class EpubBookParser : BookParser {
                 }
                 totalChars = writer.totalCharsWritten
             }
+            runCatching {
+                File(outputDir, EpubImageMarkup.EPUB_IMAGE_VERSION_MARKER).writeText("1")
+            }
 
             return ParsedBookResult(
                 title = title,
@@ -521,6 +524,7 @@ class EpubBookParser : BookParser {
         tocEntries: List<TocEntry>,
     ): List<ExtractedChapter> {
         val docCache = HashMap<String, Document>()
+        val imageDimCache = HashMap<String, Pair<Int, Int>>()
         fun loadDoc(zipPath: String): Document? {
             docCache[zipPath]?.let { return it }
             val bytes = readZipBytes(zip, zipPath, entriesByLowerPath) ?: return null
@@ -530,7 +534,7 @@ class EpubBookParser : BookParser {
         }
 
         if (tocEntries.isEmpty()) {
-            return extractFromSpineOnly(spineItems, ::loadDoc)
+            return extractFromSpineOnly(zip, entriesByLowerPath, imageDimCache, spineItems, ::loadDoc)
         }
 
         val tocByLowerPath = LinkedHashMap<String, MutableList<TocEntry>>()
@@ -542,7 +546,7 @@ class EpubBookParser : BookParser {
         }
 
         if (tocByLowerPath.isEmpty()) {
-            return extractFromSpineOnly(spineItems, ::loadDoc)
+            return extractFromSpineOnly(zip, entriesByLowerPath, imageDimCache, spineItems, ::loadDoc)
         }
 
         val chapters = mutableListOf<ExtractedChapter>()
@@ -563,8 +567,8 @@ class EpubBookParser : BookParser {
         // Walk spine items in reading order:
         // - Spine items present in TOC start their official TOC chapter(s).
         // - Unreferenced spine items AFTER an emitted TOC chapter are continuation split files
-        //   (e.g. Calibre/Kindle `part0002_split_001.html`) and are appended to the preceding chapter
-        //   instead of spawning fake extra chapters.
+        //   (e.g. Calibre/Kindle `part0002_split_001.html` or consecutive color illustration pages)
+        //   and are appended to the preceding chapter instead of spawning fake extra chapters.
         for (spineItem in spineItems) {
             val path = spineItem.item.zipPath
             val lowerKey = normalizePathSegments(path).lowercase(Locale.ROOT)
@@ -573,6 +577,10 @@ class EpubBookParser : BookParser {
                 emittedLowerPaths.add(lowerKey)
                 val doc = loadDoc(path) ?: continue
                 val (leadingPreText, sliced) = extractTocSlicesFromDocument(
+                    zip = zip,
+                    entriesByLowerPath = entriesByLowerPath,
+                    imageDimCache = imageDimCache,
+                    docZipPath = path,
                     originalDoc = doc,
                     entries = entriesForFile,
                     hasPrecedingChapter = chapters.isNotEmpty(),
@@ -584,7 +592,13 @@ class EpubBookParser : BookParser {
             } else {
                 if ("nav" in spineItem.item.properties || !spineItem.linear) continue
                 val doc = loadDoc(path) ?: continue
-                val text = extractReadableText(doc)
+                val text = extractReadableText(
+                    zip = zip,
+                    entriesByLowerPath = entriesByLowerPath,
+                    imageDimCache = imageDimCache,
+                    docZipPath = path,
+                    originalDoc = doc,
+                )
                 if (text.isBlank()) continue
 
                 if (chapters.isNotEmpty()) {
@@ -612,6 +626,10 @@ class EpubBookParser : BookParser {
                 val path = entriesForFile.first().zipPath
                 val doc = loadDoc(path) ?: continue
                 val (leadingPreText, sliced) = extractTocSlicesFromDocument(
+                    zip = zip,
+                    entriesByLowerPath = entriesByLowerPath,
+                    imageDimCache = imageDimCache,
+                    docZipPath = path,
                     originalDoc = doc,
                     entries = entriesForFile,
                     hasPrecedingChapter = chapters.isNotEmpty(),
@@ -633,11 +651,17 @@ class EpubBookParser : BookParser {
         if (boilerplateTokens.any { lowerId.contains(it) || lowerHref.contains(it) }) {
             return true
         }
+        if (extractedText.contains(EpubImageMarkup.PREFIX)) {
+            return false
+        }
         val nonWsCount = extractedText.count { !it.isWhitespace() }
         return nonWsCount < 80
     }
 
     private fun extractFromSpineOnly(
+        zip: ZipFile,
+        entriesByLowerPath: Map<String, ZipEntry>,
+        imageDimCache: MutableMap<String, Pair<Int, Int>>,
         spineItems: List<SpineItem>,
         loadDoc: (String) -> Document?,
     ): List<ExtractedChapter> {
@@ -645,7 +669,13 @@ class EpubBookParser : BookParser {
         for (spineItem in spineItems) {
             if ("nav" in spineItem.item.properties || !spineItem.linear) continue
             val doc = loadDoc(spineItem.item.zipPath) ?: continue
-            val text = extractReadableText(doc)
+            val text = extractReadableText(
+                zip = zip,
+                entriesByLowerPath = entriesByLowerPath,
+                imageDimCache = imageDimCache,
+                docZipPath = spineItem.item.zipPath,
+                originalDoc = doc,
+            )
             if (text.isBlank()) continue
             val inferredTitle = inferDocumentTitle(doc) ?: "第 ${chapters.size + 1} 章"
             chapters.add(
@@ -661,12 +691,22 @@ class EpubBookParser : BookParser {
     }
 
     private fun extractTocSlicesFromDocument(
+        zip: ZipFile,
+        entriesByLowerPath: Map<String, ZipEntry>,
+        imageDimCache: MutableMap<String, Pair<Int, Int>>,
+        docZipPath: String,
         originalDoc: Document,
         entries: List<TocEntry>,
         hasPrecedingChapter: Boolean = false,
     ): Pair<String, List<ExtractedChapter>> {
         if (entries.size == 1 && entries[0].fragment == null) {
-            val text = extractReadableText(originalDoc)
+            val text = extractReadableText(
+                zip = zip,
+                entriesByLowerPath = entriesByLowerPath,
+                imageDimCache = imageDimCache,
+                docZipPath = docZipPath,
+                originalDoc = originalDoc,
+            )
             val entry = entries[0]
             return "" to listOf(
                 ExtractedChapter(
@@ -682,6 +722,7 @@ class EpubBookParser : BookParser {
         val doc = originalDoc.clone()
         doc.select("script, style, head, noscript").remove()
         val body = doc.body()
+        val docDir = parentDirOf(docZipPath)
 
         val idToEntryIdx = HashMap<String, Int>()
         for (i in entries.indices) {
@@ -715,6 +756,23 @@ class EpubBookParser : BookParser {
 
                     if (tag == "br") {
                         activeBuffer().append('\n')
+                        return
+                    }
+
+                    if (tag == "img" || tag == "image") {
+                        val marker = resolveImageMarker(
+                            node = node,
+                            docDir = docDir,
+                            zip = zip,
+                            entriesByLowerPath = entriesByLowerPath,
+                            imageDimCache = imageDimCache,
+                        )
+                        if (marker != null) {
+                            val target = activeBuffer()
+                            ensureNewline(target)
+                            target.append(marker)
+                            ensureNewline(target)
+                        }
                         return
                     }
 
@@ -771,10 +829,17 @@ class EpubBookParser : BookParser {
         return leadingForPreviousChapter to sliced
     }
 
-    private fun extractReadableText(originalDoc: Document): String {
+    private fun extractReadableText(
+        zip: ZipFile,
+        entriesByLowerPath: Map<String, ZipEntry>,
+        imageDimCache: MutableMap<String, Pair<Int, Int>>,
+        docZipPath: String,
+        originalDoc: Document,
+    ): String {
         val doc = originalDoc.clone()
         doc.select("script, style, head, noscript").remove()
         val body = doc.body()
+        val docDir = parentDirOf(docZipPath)
         val sb = StringBuilder()
 
         fun walk(node: Node) {
@@ -784,6 +849,21 @@ class EpubBookParser : BookParser {
                     val tag = node.tagName().lowercase(Locale.ROOT)
                     if (tag == "br") {
                         sb.append('\n')
+                        return
+                    }
+                    if (tag == "img" || tag == "image") {
+                        val marker = resolveImageMarker(
+                            node = node,
+                            docDir = docDir,
+                            zip = zip,
+                            entriesByLowerPath = entriesByLowerPath,
+                            imageDimCache = imageDimCache,
+                        )
+                        if (marker != null) {
+                            ensureNewline(sb)
+                            sb.append(marker)
+                            ensureNewline(sb)
+                        }
                         return
                     }
                     val isBlock = tag in BLOCK_TAGS
@@ -804,6 +884,52 @@ class EpubBookParser : BookParser {
             walk(child)
         }
         return cleanExtractedText(sb.toString())
+    }
+
+    private fun resolveImageMarker(
+        node: Element,
+        docDir: String,
+        zip: ZipFile,
+        entriesByLowerPath: Map<String, ZipEntry>,
+        imageDimCache: MutableMap<String, Pair<Int, Int>>,
+    ): String? {
+        // Filter out tiny footnote/decoration icons (e.g. Duokan/light-novel `[注]` badges)
+        val lowerClasses = node.classNames().map { it.lowercase(Locale.ROOT) }
+        if (lowerClasses.any { it.contains("footnote") || it.contains("icon") || it.contains("emoji") }) {
+            return null
+        }
+
+        val rawSrc = node.attr("src").trim().ifEmpty {
+            node.attr("href").trim().ifEmpty {
+                node.attr("xlink:href").trim()
+            }
+        }
+        if (rawSrc.isEmpty() ||
+            rawSrc.startsWith("data:", ignoreCase = true) ||
+            rawSrc.startsWith("http://", ignoreCase = true) ||
+            rawSrc.startsWith("https://", ignoreCase = true)
+        ) {
+            return null
+        }
+
+        val (resolvedPath, _) = resolveRelativePath(docDir, rawSrc)
+        val zipEntry = findZipEntry(zip, entriesByLowerPath, resolvedPath) ?: return null
+
+        val dims = imageDimCache.getOrPut(zipEntry.name) {
+            runCatching {
+                zip.getInputStream(zipEntry).use { stream ->
+                    EpubImageMarkup.readImageDimensions(stream)
+                }
+            }.getOrDefault(0 to 0)
+        }
+
+        // Skip tiny inline icons / decorative glyphs (< 96px on both sides)
+        val (w, h) = dims
+        if (w > 0 && h > 0 && w < MIN_ILLUSTRATION_PX && h < MIN_ILLUSTRATION_PX) {
+            return null
+        }
+
+        return EpubImageMarkup.encode(zipEntry.name, w, h)
     }
 
     private fun appendNormalizedText(sb: StringBuilder, wholeText: String) {
@@ -835,13 +961,13 @@ class EpubBookParser : BookParser {
     private fun cleanExtractedText(raw: String): String {
         if (raw.isBlank()) return ""
         val lines = raw.split('\n').map { line ->
-            // Trim ASCII spaces/tabs while preserving full-width Chinese indentation (\u3000)
+            // Trim ASCII spaces/tabs and HTML &nbsp; (\u00A0) while preserving full-width Chinese indentation (\u3000)
             var start = 0
-            while (start < line.length && (line[start] == ' ' || line[start] == '\t')) {
+            while (start < line.length && (line[start] == ' ' || line[start] == '\t' || line[start] == '\u00A0')) {
                 start++
             }
             var end = line.length
-            while (end > start && (line[end - 1] == ' ' || line[end - 1] == '\t')) {
+            while (end > start && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == '\u00A0')) {
                 end--
             }
             line.substring(start, end)
@@ -926,6 +1052,7 @@ class EpubBookParser : BookParser {
     companion object {
         private const val CONTENT_FILE_NAME = "content.utf8"
         private const val DEFAULT_AUTHOR = "未知作者"
+        private const val MIN_ILLUSTRATION_PX = 96
 
         private val WHITESPACE_REGEX = Regex("""\s+""")
         private val XML_ENCODING_REGEX = Regex("""encoding=["']([A-Za-z0-9._-]+)["']""", RegexOption.IGNORE_CASE)
