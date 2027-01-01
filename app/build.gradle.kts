@@ -13,15 +13,19 @@ android {
         applicationId = "com.moyue.reader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.4.2"
+        versionCode = 13
+        versionName = "1.4.3"
+
+        resourceConfigurations += listOf("zh", "en")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -44,7 +48,20 @@ android {
 
     packaging {
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/*.version",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "/META-INF/DEPENDENCIES",
+                "/META-INF/README*",
+                "DebugProbesKt.bin",
+                "README.md",
+                "nlp/word_freq_dict.txt",
+                "nlp/chinese_ts_char.txt",
+                "org/apache/commons/codec/language/**",
+                "okhttp3/internal/publicsuffix/publicsuffixes.gz",
+            )
         }
     }
 }
