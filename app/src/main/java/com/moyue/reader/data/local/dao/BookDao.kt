@@ -67,6 +67,9 @@ interface BookDao {
     @Query("UPDATE books SET collection_id = NULL WHERE collection_id = :collectionId")
     suspend fun clearCollectionForBooks(collectionId: String)
 
+    @Query("UPDATE books SET collection_id = :newCollectionId WHERE collection_id = :oldCollectionId")
+    suspend fun reassignCollectionForBooks(oldCollectionId: String, newCollectionId: String?)
+
     @Query("DELETE FROM books WHERE id = :bookId")
     suspend fun deleteById(bookId: String)
 }

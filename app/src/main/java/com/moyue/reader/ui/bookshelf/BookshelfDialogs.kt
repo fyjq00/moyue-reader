@@ -121,9 +121,7 @@ internal fun CreateOrRenameCollectionDialog(
 internal fun MoveToCollectionDialog(
     book: Book,
     bookDisplayTitle: String,
-    collections: List<BookCollection>,
-    collectionDisplayNames: Map<String, String>,
-    collectionBookCounts: Map<String, Int>,
+    collectionOptions: List<CollectionHierarchyOption>,
     onDismiss: () -> Unit,
     onSelectCollection: (String?) -> Unit,
     onCreateNewCollectionAndMove: () -> Unit,
@@ -177,7 +175,7 @@ internal fun MoveToCollectionDialog(
                     }
                 }
 
-                if (collections.isEmpty()) {
+                if (collectionOptions.isEmpty()) {
                     Text(
                         text = "暂无书集，可立即新建一个书集并将本书移入。",
                         style = MaterialTheme.typography.bodyMedium,
@@ -188,22 +186,26 @@ internal fun MoveToCollectionDialog(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 260.dp),
+                            .heightIn(max = 280.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         items(
-                            items = collections,
-                            key = { it.id },
-                        ) { collection ->
-                            val isCurrent = book.collectionId == collection.id
-                            val displayName = collectionDisplayNames[collection.id] ?: collection.name
-                            val count = collectionBookCounts[collection.id] ?: 0
+                            items = collectionOptions,
+                            key = { it.collection.id },
+                        ) { option ->
+                            val isCurrent = book.collectionId == option.collection.id
+                            val indentDp = (option.depth.coerceAtMost(4) * 14).dp
+                            val subtitle = when {
+                                option.subCollectionCount > 0 ->
+                                    "${option.subCollectionCount} 个子书集 · 共 ${option.totalBookCount} 本"
+                                else -> "共 ${option.totalBookCount} 本"
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .clickable { onSelectCollection(collection.id) }
-                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                    .clickable { onSelectCollection(option.collection.id) }
+                                    .padding(start = 8.dp + indentDp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
@@ -216,23 +218,23 @@ internal fun MoveToCollectionDialog(
                                     },
                                     modifier = Modifier.size(20.dp),
                                 )
-                                Spacer(modifier = Modifier.width(12.dp))
+                                Spacer(modifier = Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = displayName,
+                                        text = option.displayName,
                                         style = MaterialTheme.typography.bodyLarge,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = "共 $count 本",
+                                        text = subtitle,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                                 RadioButton(
                                     selected = isCurrent,
-                                    onClick = { onSelectCollection(collection.id) },
+                                    onClick = { onSelectCollection(option.collection.id) },
                                 )
                             }
                         }
@@ -251,6 +253,142 @@ internal fun MoveToCollectionDialog(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("新建书集并移入")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        },
+    )
+}
+
+@Composable
+internal fun MoveCollectionDialog(
+    collection: BookCollection,
+    collectionDisplayName: String,
+    collectionOptions: List<CollectionHierarchyOption>,
+    forbiddenTargetIds: Set<String>,
+    onDismiss: () -> Unit,
+    onSelectParent: (String?) -> Unit,
+) {
+    val availableTargets = remember(collection.id, collectionOptions, forbiddenTargetIds) {
+        collectionOptions.filter { option ->
+            option.collection.id != collection.id && option.collection.id !in forbiddenTargetIds
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("移动书集")
+                Text(
+                    text = "「$collectionDisplayName」",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (collection.parentId != null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelectParent(null) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Output,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = "移回主书架（顶级书集）",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
+                    }
+                }
+
+                if (availableTargets.isEmpty()) {
+                    Text(
+                        text = "暂无其他可移入的目标书集。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(
+                            items = availableTargets,
+                            key = { it.collection.id },
+                        ) { option ->
+                            val isCurrentParent = collection.parentId == option.collection.id
+                            val indentDp = (option.depth.coerceAtMost(4) * 14).dp
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSelectParent(option.collection.id) }
+                                    .padding(start = 8.dp + indentDp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    tint = if (isCurrentParent) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = option.displayName,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = option.pathLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                RadioButton(
+                                    selected = isCurrentParent,
+                                    onClick = { onSelectParent(option.collection.id) },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -374,14 +512,16 @@ internal fun AddBooksToCollectionDialog(
 @Composable
 internal fun ConfirmDissolveCollectionDialog(
     collectionDisplayName: String,
+    hasParent: Boolean = false,
     onDismiss: () -> Unit,
     onConfirmDissolve: () -> Unit,
 ) {
+    val destination = if (hasParent) "上级书集" else "主书架"
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("解散书集") },
         text = {
-            Text("解散书集「$collectionDisplayName」不会删除里面的书籍，所有书籍将回到主书架。")
+            Text("解散书集「$collectionDisplayName」不会删除里面的书籍和子书集，所有内容将移回$destination。")
         },
         confirmButton = {
             TextButton(onClick = onConfirmDissolve) {
@@ -517,6 +657,8 @@ internal fun CollectionActionsBottomSheet(
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onAddBooks: () -> Unit,
+    onCreateSubCollection: () -> Unit,
+    onMoveCollection: () -> Unit,
     onRename: () -> Unit,
     onDissolve: () -> Unit,
 ) {
@@ -539,8 +681,13 @@ internal fun CollectionActionsBottomSheet(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val summary = if (folder.subCollectionCount > 0) {
+                    "${folder.subCollectionCount} 个子书集 · 共 ${folder.totalBookCount} 本书籍"
+                } else {
+                    "共 ${folder.totalBookCount} 本书籍"
+                }
                 Text(
-                    text = "共 ${folder.books.size} 本书籍",
+                    text = summary,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -567,6 +714,28 @@ internal fun CollectionActionsBottomSheet(
                 modifier = Modifier.clickable {
                     onDismiss()
                     onAddBooks()
+                },
+            )
+            ListItem(
+                headlineContent = { Text("新建子书集") },
+                leadingContent = {
+                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null)
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onCreateSubCollection()
+                },
+            )
+            ListItem(
+                headlineContent = { Text("移动到其他书集") },
+                leadingContent = {
+                    Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null)
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onMoveCollection()
                 },
             )
             ListItem(

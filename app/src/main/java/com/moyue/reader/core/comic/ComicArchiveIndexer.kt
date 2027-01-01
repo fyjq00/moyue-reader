@@ -164,6 +164,50 @@ object ComicArchiveIndexer {
         return IndexedComicResult(manifest = manifest, coverPath = coverPath, fileSizeBytes = totalSize)
     }
 
+    fun indexImageFiles(
+        context: Context,
+        title: String,
+        images: List<ScannedFile>,
+        outputDir: File,
+    ): IndexedComicResult {
+        outputDir.mkdirs()
+        if (images.isEmpty()) {
+            throw IllegalArgumentException("文件夹「$title」内未找到可识别的漫画图片")
+        }
+        val sorted = images.sortedWith(compareBy(NaturalOrderComparator) { it.name })
+        val totalSize = sorted.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val pages = sorted.mapIndexed { idx, file ->
+            ComicPageEntry(
+                index = idx,
+                locator = file.uri,
+                displayName = file.name,
+                sectionIndex = 0,
+            )
+        }
+        val sections = listOf(
+            ComicSection(
+                index = 0,
+                title = title,
+                startPageIndex = 0,
+                pageCount = pages.size,
+            ),
+        )
+        val coverPath = runCatching {
+            val firstUri = Uri.parse(sorted.first().uri)
+            val bytes = context.contentResolver.openInputStream(firstUri)?.use { it.readBytes() }
+            if (bytes != null) saveCoverThumbnail(bytes, File(outputDir, COVER_FILE_NAME)) else null
+        }.getOrNull()
+
+        val manifest = ComicManifest(
+            format = BookFormat.COMIC_FOLDER,
+            title = title,
+            author = "本地图集",
+            pages = pages,
+            sections = sections,
+        )
+        return IndexedComicResult(manifest = manifest, coverPath = coverPath, fileSizeBytes = totalSize)
+    }
+
     internal fun openZipWithCharsetFallback(channel: SeekableByteChannel): ZipFile {
         channel.position(0L)
         val utf8Zip = ZipFile.builder()

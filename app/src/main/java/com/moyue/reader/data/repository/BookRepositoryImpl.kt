@@ -3,12 +3,18 @@ package com.moyue.reader.data.repository
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
 import androidx.room.withTransaction
 import com.moyue.reader.core.comic.ComicArchiveIndexer
 import com.moyue.reader.core.comic.ComicFormatDetector
 import com.moyue.reader.core.comic.ComicManifest
 import com.moyue.reader.core.comic.ComicManifestStore
+import com.moyue.reader.core.comic.FolderImportPlanner
+import com.moyue.reader.core.comic.ImportPlanNode
+import com.moyue.reader.core.comic.ScannedDirectory
+import com.moyue.reader.core.comic.ScannedFile
 import com.moyue.reader.core.parser.BookParser
 import com.moyue.reader.core.parser.EpubImageMarkup
 import com.moyue.reader.core.search.BookSearchEngine
@@ -18,9 +24,12 @@ import com.moyue.reader.data.local.entity.BookCollectionEntity
 import com.moyue.reader.data.local.entity.BookEntity
 import com.moyue.reader.data.local.toDomain
 import com.moyue.reader.data.local.toEntity
+import com.moyue.reader.domain.model.BatchImportProgress
+import com.moyue.reader.domain.model.BatchImportResult
 import com.moyue.reader.domain.model.Book
 import com.moyue.reader.domain.model.BookCollection
 import com.moyue.reader.domain.model.BookFormat
+import com.moyue.reader.domain.model.BookshelfTab
 import com.moyue.reader.domain.model.Bookmark
 import com.moyue.reader.domain.model.Chapter
 import com.moyue.reader.domain.model.SearchHistory
@@ -73,9 +82,18 @@ class BookRepositoryImpl(
     override suspend fun createCollection(
         name: String,
         shelfType: String,
+        parentId: String?,
     ): BookCollection = withContext(Dispatchers.IO) {
         val trimmed = name.trim()
         require(trimmed.isNotEmpty()) { "书集名称不能为空" }
+        val resolvedParentId = if (parentId != null) {
+            val parent = database.bookCollectionDao().getById(parentId)
+                ?: throw IllegalArgumentException("上级书集不存在")
+            require(parent.shelfType == shelfType) { "不能跨书架类型创建子书集" }
+            parent.id
+        } else {
+            null
+        }
         val now = System.currentTimeMillis()
         val entity = BookCollectionEntity(
             id = UUID.randomUUID().toString(),
@@ -83,8 +101,14 @@ class BookRepositoryImpl(
             createdAt = now,
             updatedAt = now,
             shelfType = shelfType,
+            parentId = resolvedParentId,
         )
-        database.bookCollectionDao().upsert(entity)
+        database.withTransaction {
+            database.bookCollectionDao().upsert(entity)
+            if (resolvedParentId != null) {
+                database.bookCollectionDao().updateUpdatedAt(resolvedParentId, now)
+            }
+        }
         entity.toDomain()
     }
 
@@ -100,11 +124,54 @@ class BookRepositoryImpl(
         }
     }
 
+    override suspend fun moveCollectionToParent(collectionId: String, parentId: String?) {
+        withContext(Dispatchers.IO) {
+            require(collectionId != parentId) { "不能将书集移动到自身内部" }
+            val allCollections = database.bookCollectionDao().getAll()
+            val byId = allCollections.associateBy { it.id }
+            val target = byId[collectionId] ?: throw IllegalArgumentException("未找到该书集")
+            if (parentId != null) {
+                val parent = byId[parentId] ?: throw IllegalArgumentException("目标书集不存在")
+                require(parent.shelfType == target.shelfType) { "不能跨书架类型移动书集" }
+                // Prevent cycles: walk upwards from target parent
+                val visited = HashSet<String>()
+                var cursor: String? = parent.id
+                while (cursor != null && visited.add(cursor)) {
+                    require(cursor != collectionId) { "不能将书集移动到其子书集中" }
+                    cursor = byId[cursor]?.parentId
+                }
+            }
+            val now = System.currentTimeMillis()
+            database.withTransaction {
+                database.bookCollectionDao().updateParentId(collectionId, parentId, now)
+                if (parentId != null) {
+                    database.bookCollectionDao().updateUpdatedAt(parentId, now)
+                }
+            }
+        }
+    }
+
     override suspend fun deleteCollection(collectionId: String) {
         withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
             database.withTransaction {
-                database.bookDao().clearCollectionForBooks(collectionId)
+                val target = database.bookCollectionDao().getById(collectionId)
+                val parentId = target?.parentId?.takeIf { pid ->
+                    pid != collectionId && database.bookCollectionDao().getById(pid) != null
+                }
+                database.bookDao().reassignCollectionForBooks(
+                    oldCollectionId = collectionId,
+                    newCollectionId = parentId,
+                )
+                database.bookCollectionDao().reparentChildren(
+                    oldParentId = collectionId,
+                    newParentId = parentId,
+                    updatedAt = now,
+                )
                 database.bookCollectionDao().deleteById(collectionId)
+                if (parentId != null) {
+                    database.bookCollectionDao().updateUpdatedAt(parentId, now)
+                }
             }
         }
     }
@@ -145,6 +212,20 @@ class BookRepositoryImpl(
         inputStream: InputStream,
         fileName: String,
         customChapterRegex: String?,
+    ): Book = importBookInternal(
+        inputStream = inputStream,
+        fileName = fileName,
+        customChapterRegex = customChapterRegex,
+        collectionId = null,
+        addedTime = System.currentTimeMillis(),
+    )
+
+    private suspend fun importBookInternal(
+        inputStream: InputStream,
+        fileName: String,
+        customChapterRegex: String?,
+        collectionId: String?,
+        addedTime: Long,
     ): Book = withContext(Dispatchers.IO) {
         val bookId = UUID.randomUUID().toString()
         val bookDir = File(context.filesDir, "books/$bookId")
@@ -160,7 +241,6 @@ class BookRepositoryImpl(
             }
 
             val parsed = bookParser.parse(sourceFile, bookDir, customChapterRegex)
-            val now = System.currentTimeMillis()
             val bookEntity = BookEntity(
                 id = bookId,
                 title = parsed.title,
@@ -175,9 +255,10 @@ class BookRepositoryImpl(
                 currentChapterIndex = 0,
                 currentCharOffset = 0,
                 lastReadTime = 0L,
-                addedTime = now,
+                addedTime = addedTime,
                 convertToSimplifiedOverride = null,
                 customChapterRegex = customChapterRegex,
+                collectionId = collectionId,
             )
             val chapterEntities = parsed.chapters.map { it.toEntity(bookId) }
 
@@ -198,9 +279,25 @@ class BookRepositoryImpl(
     override suspend fun importBook(
         uri: Uri,
         customChapterRegex: String?,
+    ): Book = importBookUriInternal(
+        uri = uri,
+        customChapterRegex = customChapterRegex,
+        collectionId = null,
+        addedTime = System.currentTimeMillis(),
+        assumePersistablePermission = false,
+    )
+
+    private suspend fun importBookUriInternal(
+        uri: Uri,
+        customChapterRegex: String?,
+        collectionId: String?,
+        addedTime: Long,
+        assumePersistablePermission: Boolean,
+        knownDisplayName: String? = null,
+        knownFileSize: Long = 0L,
     ): Book = withContext(Dispatchers.IO) {
-        val displayName = resolveDisplayName(uri)
-        val fileSize = resolveFileSize(uri)
+        val displayName = knownDisplayName?.takeIf { it.isNotBlank() } ?: resolveDisplayName(uri)
+        val fileSize = if (knownFileSize > 0L) knownFileSize else resolveFileSize(uri)
         val header = ByteArray(16)
         val headerLen = context.contentResolver.openInputStream(uri)?.use { stream ->
             stream.read(header)
@@ -226,13 +323,22 @@ class BookRepositoryImpl(
                 displayName = displayName,
                 format = resolvedFormat,
                 fileSize = fileSize,
+                collectionId = collectionId,
+                addedTime = addedTime,
+                assumePersistablePermission = assumePersistablePermission,
             )
         }
 
         val inputStream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalArgumentException("Unable to open input stream for URI: $uri")
         inputStream.use { stream ->
-            importBook(stream, displayName, customChapterRegex)
+            importBookInternal(
+                inputStream = stream,
+                fileName = displayName,
+                customChapterRegex = customChapterRegex,
+                collectionId = collectionId,
+                addedTime = addedTime,
+            )
         }
     }
 
@@ -314,6 +420,432 @@ class BookRepositoryImpl(
             bookDir.deleteRecursively()
             throw t
         }
+    }
+
+    override suspend fun importBooks(
+        uris: List<Uri>,
+        targetCollectionId: String?,
+        onProgress: (BatchImportProgress) -> Unit,
+    ): BatchImportResult = withContext(Dispatchers.IO) {
+        if (uris.isEmpty()) {
+            return@withContext BatchImportResult(emptyList(), emptyList())
+        }
+        val targetCollection = targetCollectionId?.let { database.bookCollectionDao().getById(it) }
+        val baseTime = System.currentTimeMillis()
+        val importedBooks = ArrayList<Book>(uris.size)
+        val failedItems = ArrayList<Pair<String, String>>()
+
+        uris.forEachIndexed { index, uri ->
+            val displayName = resolveDisplayName(uri)
+            onProgress(
+                BatchImportProgress(
+                    completedCount = index,
+                    totalCount = uris.size,
+                    currentLabel = displayName,
+                ),
+            )
+            runCatching {
+                val book = importBookUriInternal(
+                    uri = uri,
+                    customChapterRegex = null,
+                    collectionId = null,
+                    addedTime = baseTime - index,
+                    assumePersistablePermission = false,
+                    knownDisplayName = displayName,
+                )
+                val expectedShelfType = if (book.isComic) BookshelfTab.COMIC.name else BookshelfTab.NOVEL.name
+                if (targetCollection != null && targetCollection.shelfType == expectedShelfType) {
+                    database.bookDao().updateCollectionId(book.id, targetCollection.id)
+                    database.bookCollectionDao().updateUpdatedAt(targetCollection.id, baseTime)
+                    book.copy(collectionId = targetCollection.id)
+                } else {
+                    book
+                }
+            }.onSuccess { book ->
+                importedBooks.add(book)
+            }.onFailure { err ->
+                failedItems.add(displayName to (err.message ?: "无法解析该文件"))
+            }
+        }
+
+        onProgress(
+            BatchImportProgress(
+                completedCount = uris.size,
+                totalCount = uris.size,
+                currentLabel = "导入完成",
+            ),
+        )
+
+        BatchImportResult(
+            importedBooks = importedBooks,
+            createdCollections = emptyList(),
+            failedItems = failedItems,
+        )
+    }
+
+    override suspend fun importComicFolderBatch(
+        treeUri: Uri,
+        targetParentCollectionId: String?,
+        onProgress: (BatchImportProgress) -> Unit,
+    ): BatchImportResult = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+
+        onProgress(BatchImportProgress(0, 0, "正在扫描文件夹结构…"))
+        val scannedRoot = scanDocumentTree(treeUri, fallbackRootName = "本地漫画文件夹")
+        val plan = FolderImportPlanner.planComicFolder(
+            root = scannedRoot,
+            isExtraComicArchive = { file ->
+                if (file.name.endsWith(".epub", ignoreCase = true)) {
+                    isUriComicEpub(Uri.parse(file.uri))
+                } else {
+                    false
+                }
+            },
+        ) ?: throw IllegalArgumentException("所选文件夹内未找到可识别的漫画图片（JPG/PNG/WebP）或漫画文件")
+
+        val validParentId = targetParentCollectionId?.let { pid ->
+            database.bookCollectionDao().getById(pid)
+                ?.takeIf { it.shelfType == BookshelfTab.COMIC.name }
+                ?.id
+        }
+
+        executeFolderImportPlan(
+            plan = plan,
+            treeUri = treeUri,
+            shelfType = BookshelfTab.COMIC.name,
+            initialParentId = validParentId,
+            onProgress = onProgress,
+        )
+    }
+
+    override suspend fun importNovelFolderBatch(
+        treeUri: Uri,
+        targetParentCollectionId: String?,
+        onProgress: (BatchImportProgress) -> Unit,
+    ): BatchImportResult = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+
+        onProgress(BatchImportProgress(0, 0, "正在扫描小说文件夹结构…"))
+        val scannedRoot = scanDocumentTree(treeUri, fallbackRootName = "本地小说文件夹")
+        val plan = FolderImportPlanner.planNovelFolder(
+            root = scannedRoot,
+            isSupportedNovelFile = { file ->
+                if (!FolderImportPlanner.isNovelFileName(file.name)) {
+                    false
+                } else if (file.name.endsWith(".epub", ignoreCase = true)) {
+                    !isUriComicEpub(Uri.parse(file.uri))
+                } else {
+                    true
+                }
+            },
+        ) ?: throw IllegalArgumentException("所选文件夹内未找到可识别的 TXT / EPUB 小说文件")
+
+        val validParentId = targetParentCollectionId?.let { pid ->
+            database.bookCollectionDao().getById(pid)
+                ?.takeIf { it.shelfType == BookshelfTab.NOVEL.name }
+                ?.id
+        }
+
+        executeFolderImportPlan(
+            plan = plan,
+            treeUri = treeUri,
+            shelfType = BookshelfTab.NOVEL.name,
+            initialParentId = validParentId,
+            onProgress = onProgress,
+        )
+    }
+
+    private suspend fun executeFolderImportPlan(
+        plan: ImportPlanNode,
+        treeUri: Uri,
+        shelfType: String,
+        initialParentId: String?,
+        onProgress: (BatchImportProgress) -> Unit,
+    ): BatchImportResult {
+        val totalBooks = FolderImportPlanner.countBooks(plan)
+        val baseTime = System.currentTimeMillis()
+        var completedBooks = 0
+        var bookOrderIndex = 0
+        var collectionOrderIndex = 0
+
+        val importedBooks = ArrayList<Book>(totalBooks)
+        val createdCollections = ArrayList<BookCollection>()
+        val failedItems = ArrayList<Pair<String, String>>()
+
+        suspend fun executeNode(
+            node: ImportPlanNode,
+            parentCollectionId: String?,
+        ): Int {
+            return when (node) {
+                is ImportPlanNode.CollectionNode -> {
+                    val colTimestamp = baseTime - collectionOrderIndex
+                    collectionOrderIndex++
+                    val entity = BookCollectionEntity(
+                        id = UUID.randomUUID().toString(),
+                        name = node.name.trim().ifEmpty { "未命名书集" },
+                        createdAt = colTimestamp,
+                        updatedAt = colTimestamp,
+                        shelfType = shelfType,
+                        parentId = parentCollectionId,
+                    )
+                    database.bookCollectionDao().upsert(entity)
+                    val created = entity.toDomain()
+
+                    var importedUnderThis = 0
+                    for (child in node.children) {
+                        importedUnderThis += executeNode(child, created.id)
+                    }
+
+                    if (importedUnderThis > 0) {
+                        createdCollections.add(created)
+                    } else {
+                        // Clean up empty collection if every child failed
+                        database.bookCollectionDao().deleteById(created.id)
+                    }
+                    importedUnderThis
+                }
+
+                is ImportPlanNode.ImageComicNode -> {
+                    onProgress(
+                        BatchImportProgress(
+                            completedCount = completedBooks,
+                            totalCount = totalBooks,
+                            currentLabel = "《${node.title}》",
+                        ),
+                    )
+                    val bookTime = baseTime - bookOrderIndex
+                    bookOrderIndex++
+                    val bookId = UUID.randomUUID().toString()
+                    val bookDir = File(context.filesDir, "books/$bookId")
+                    val succeeded = runCatching {
+                        val indexed = ComicArchiveIndexer.indexImageFiles(
+                            context = context,
+                            title = node.title,
+                            images = node.images,
+                            outputDir = bookDir,
+                        )
+                        persistIndexedComic(
+                            bookId = bookId,
+                            bookDir = bookDir,
+                            indexed = indexed,
+                            sourceFilePath = "",
+                            sourceUri = treeUri.toString(),
+                            collectionId = parentCollectionId,
+                            addedTime = bookTime,
+                        )
+                    }.onSuccess { book ->
+                        importedBooks.add(book)
+                    }.onFailure { err ->
+                        bookDir.deleteRecursively()
+                        failedItems.add(node.title to (err.message ?: "索引图集失败"))
+                    }.isSuccess
+                    completedBooks++
+                    if (succeeded) 1 else 0
+                }
+
+                is ImportPlanNode.FileBookNode -> {
+                    onProgress(
+                        BatchImportProgress(
+                            completedCount = completedBooks,
+                            totalCount = totalBooks,
+                            currentLabel = node.file.name,
+                        ),
+                    )
+                    val bookTime = baseTime - bookOrderIndex
+                    bookOrderIndex++
+                    val succeeded = runCatching {
+                        importBookUriInternal(
+                            uri = Uri.parse(node.file.uri),
+                            customChapterRegex = null,
+                            collectionId = parentCollectionId,
+                            addedTime = bookTime,
+                            assumePersistablePermission = true,
+                            knownDisplayName = node.file.name,
+                            knownFileSize = node.file.sizeBytes,
+                        )
+                    }.onSuccess { book ->
+                        importedBooks.add(book)
+                    }.onFailure { err ->
+                        failedItems.add(node.file.name to (err.message ?: "导入文件失败"))
+                    }.isSuccess
+                    completedBooks++
+                    if (succeeded) 1 else 0
+                }
+            }
+        }
+
+        executeNode(plan, initialParentId)
+        if (initialParentId != null && importedBooks.isNotEmpty()) {
+            database.bookCollectionDao().updateUpdatedAt(initialParentId, baseTime)
+        }
+
+        onProgress(
+            BatchImportProgress(
+                completedCount = totalBooks,
+                totalCount = totalBooks,
+                currentLabel = "导入完成",
+            ),
+        )
+
+        return BatchImportResult(
+            importedBooks = importedBooks,
+            createdCollections = createdCollections,
+            failedItems = failedItems,
+        )
+    }
+
+    private fun scanDocumentTree(
+        treeUri: Uri,
+        fallbackRootName: String,
+    ): ScannedDirectory {
+        val fastResult = runCatching {
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            val rootName = queryDocumentDisplayName(rootDocUri)
+                ?: DocumentFile.fromTreeUri(context, treeUri)?.name
+                ?: fallbackRootName
+            val visitedDocIds = HashSet<String>()
+
+            fun scanByDocId(docId: String, dirName: String, depth: Int): ScannedDirectory {
+                if (depth > MAX_FOLDER_SCAN_DEPTH || !visitedDocIds.add(docId)) {
+                    return ScannedDirectory(name = dirName)
+                }
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+                val files = ArrayList<ScannedFile>()
+                val subDirs = ArrayList<ScannedDirectory>()
+
+                val projection = arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                )
+                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    while (cursor.moveToNext()) {
+                        if (idIdx < 0 || nameIdx < 0) continue
+                        val childId = cursor.getString(idIdx) ?: continue
+                        val childName = cursor.getString(nameIdx)?.trim() ?: continue
+                        if (childName.isEmpty() || childName.startsWith(".") || childName == "__MACOSX") {
+                            continue
+                        }
+                        val mimeType = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) {
+                            cursor.getString(mimeIdx)
+                        } else {
+                            null
+                        }
+                        val isDirectory = mimeType == DocumentsContract.Document.MIME_TYPE_DIR
+                        if (isDirectory) {
+                            subDirs.add(scanByDocId(childId, childName, depth + 1))
+                        } else {
+                            val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                                cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                            } else {
+                                0L
+                            }
+                            val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            files.add(
+                                ScannedFile(
+                                    name = childName,
+                                    uri = childUri.toString(),
+                                    sizeBytes = size,
+                                ),
+                            )
+                        }
+                    }
+                }
+                return ScannedDirectory(
+                    name = dirName,
+                    files = files,
+                    subdirectories = subDirs,
+                )
+            }
+
+            scanByDocId(rootDocId, rootName.trim().ifEmpty { fallbackRootName }, 0)
+        }
+
+        if (fastResult.isSuccess) {
+            return fastResult.getOrThrow()
+        }
+
+        // Fallback via DocumentFile API
+        val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
+            ?: throw IllegalArgumentException("无法访问所选文件夹，请重新授权")
+        val rootName = rootDoc.name?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackRootName
+
+        fun scanDocFile(dir: DocumentFile, dirName: String, depth: Int): ScannedDirectory {
+            if (depth > MAX_FOLDER_SCAN_DEPTH) {
+                return ScannedDirectory(name = dirName)
+            }
+            val files = ArrayList<ScannedFile>()
+            val subDirs = ArrayList<ScannedDirectory>()
+            for (child in dir.listFiles()) {
+                val childName = child.name?.trim() ?: continue
+                if (childName.isEmpty() || childName.startsWith(".") || childName == "__MACOSX") {
+                    continue
+                }
+                if (child.isDirectory) {
+                    subDirs.add(scanDocFile(child, childName, depth + 1))
+                } else if (child.isFile) {
+                    files.add(
+                        ScannedFile(
+                            name = childName,
+                            uri = child.uri.toString(),
+                            sizeBytes = child.length().coerceAtLeast(0L),
+                        ),
+                    )
+                }
+            }
+            return ScannedDirectory(name = dirName, files = files, subdirectories = subDirs)
+        }
+
+        return scanDocFile(rootDoc, rootName, 0)
+    }
+
+    private fun queryDocumentDisplayName(docUri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(
+                docUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    if (idx >= 0 && !cursor.isNull(idx)) {
+                        cursor.getString(idx)?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun isUriComicEpub(uri: Uri): Boolean {
+        return runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                java.io.FileInputStream(pfd.fileDescriptor).channel.use { ch ->
+                    ComicFormatDetector.isComicEpub(ch)
+                }
+            } ?: false
+        }.getOrDefault(false)
     }
 
     override suspend fun updateComicReadingMode(bookId: String, mode: String?) {
@@ -615,6 +1147,9 @@ class BookRepositoryImpl(
         displayName: String,
         format: BookFormat,
         fileSize: Long,
+        collectionId: String? = null,
+        addedTime: Long = System.currentTimeMillis(),
+        assumePersistablePermission: Boolean = false,
     ): Book {
         val bookId = UUID.randomUUID().toString()
         val bookDir = File(context.filesDir, "books/$bookId")
@@ -624,13 +1159,17 @@ class BookRepositoryImpl(
         try {
             bookDir.mkdirs()
 
-            val hasPersistablePermission = runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
+            val hasPersistablePermission = if (assumePersistablePermission) {
                 true
-            }.getOrDefault(false)
+            } else {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                    true
+                }.getOrDefault(false)
+            }
 
             if (hasPersistablePermission) {
                 val directIndexed = runCatching {
@@ -650,6 +1189,8 @@ class BookRepositoryImpl(
                         indexed = directIndexed.getOrThrow(),
                         sourceFilePath = "",
                         sourceUri = uri.toString(),
+                        collectionId = collectionId,
+                        addedTime = addedTime,
                     )
                 }
             }
@@ -673,6 +1214,8 @@ class BookRepositoryImpl(
                 indexed = indexed,
                 sourceFilePath = localCopy.absolutePath,
                 sourceUri = null,
+                collectionId = collectionId,
+                addedTime = addedTime,
             )
         } catch (t: Throwable) {
             bookDir.deleteRecursively()
@@ -686,10 +1229,11 @@ class BookRepositoryImpl(
         indexed: com.moyue.reader.core.comic.IndexedComicResult,
         sourceFilePath: String,
         sourceUri: String?,
+        collectionId: String? = null,
+        addedTime: Long = System.currentTimeMillis(),
     ): Book {
         val manifestFile = File(bookDir, ComicManifest.MANIFEST_FILE_NAME)
         ComicManifestStore.write(manifestFile, indexed.manifest)
-        val now = System.currentTimeMillis()
         val bookEntity = BookEntity(
             id = bookId,
             title = indexed.manifest.title,
@@ -704,9 +1248,10 @@ class BookRepositoryImpl(
             currentChapterIndex = 0,
             currentCharOffset = 0,
             lastReadTime = 0L,
-            addedTime = now,
+            addedTime = addedTime,
             convertToSimplifiedOverride = null,
             customChapterRegex = null,
+            collectionId = collectionId,
             sourceUri = sourceUri,
             comicReadingMode = null,
         )
@@ -1038,5 +1583,6 @@ class BookRepositoryImpl(
     private companion object {
         const val CHAPTER_CACHE_CAPACITY = 16
         const val MAX_SEARCH_HISTORY_PER_BOOK = 50
+        const val MAX_FOLDER_SCAN_DEPTH = 16
     }
 }

@@ -25,7 +25,7 @@ import com.moyue.reader.data.local.entity.SearchHistoryEntity
         SearchHistoryEntity::class,
         BookCollectionEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class MoYueDatabase : RoomDatabase() {
@@ -70,6 +70,12 @@ abstract class MoYueDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE book_collections ADD COLUMN parent_id TEXT")
+            }
+        }
+
         @Volatile
         private var instance: MoYueDatabase? = null
 
@@ -80,7 +86,7 @@ abstract class MoYueDatabase : RoomDatabase() {
                     MoYueDatabase::class.java,
                     DATABASE_NAME,
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { instance = it }
             }

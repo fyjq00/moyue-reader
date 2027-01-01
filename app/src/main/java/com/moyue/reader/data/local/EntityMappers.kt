@@ -151,6 +151,7 @@ fun BookCollectionEntity.toDomain(): BookCollection = BookCollection(
     createdAt = createdAt,
     updatedAt = updatedAt,
     shelfType = shelfType,
+    parentId = parentId,
 )
 
 fun BookCollection.toEntity(): BookCollectionEntity = BookCollectionEntity(
@@ -159,4 +160,5 @@ fun BookCollection.toEntity(): BookCollectionEntity = BookCollectionEntity(
     createdAt = createdAt,
     updatedAt = updatedAt,
     shelfType = shelfType,
+    parentId = parentId,
 )

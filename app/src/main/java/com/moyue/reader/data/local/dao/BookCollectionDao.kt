@@ -28,6 +28,12 @@ interface BookCollectionDao {
     @Query("UPDATE book_collections SET updated_at = :updatedAt WHERE id = :id")
     suspend fun updateUpdatedAt(id: String, updatedAt: Long)
 
+    @Query("UPDATE book_collections SET parent_id = :parentId, updated_at = :updatedAt WHERE id = :id")
+    suspend fun updateParentId(id: String, parentId: String?, updatedAt: Long)
+
+    @Query("UPDATE book_collections SET parent_id = :newParentId, updated_at = :updatedAt WHERE parent_id = :oldParentId")
+    suspend fun reparentChildren(oldParentId: String, newParentId: String?, updatedAt: Long)
+
     @Query("DELETE FROM book_collections WHERE id = :id")
     suspend fun deleteById(id: String)
 }

@@ -1,6 +1,8 @@
 package com.moyue.reader.domain.repository
 
 import android.net.Uri
+import com.moyue.reader.domain.model.BatchImportProgress
+import com.moyue.reader.domain.model.BatchImportResult
 import com.moyue.reader.domain.model.Book
 import com.moyue.reader.domain.model.BookCollection
 import com.moyue.reader.domain.model.Bookmark
@@ -25,9 +27,12 @@ interface BookRepository {
     suspend fun createCollection(
         name: String,
         shelfType: String = "NOVEL",
+        parentId: String? = null,
     ): BookCollection
 
     suspend fun renameCollection(collectionId: String, newName: String)
+
+    suspend fun moveCollectionToParent(collectionId: String, parentId: String?)
 
     suspend fun deleteCollection(collectionId: String)
 
@@ -52,6 +57,24 @@ interface BookRepository {
     ): Book
 
     suspend fun importComicFolder(treeUri: Uri): Book
+
+    suspend fun importBooks(
+        uris: List<Uri>,
+        targetCollectionId: String? = null,
+        onProgress: (BatchImportProgress) -> Unit = {},
+    ): BatchImportResult
+
+    suspend fun importComicFolderBatch(
+        treeUri: Uri,
+        targetParentCollectionId: String? = null,
+        onProgress: (BatchImportProgress) -> Unit = {},
+    ): BatchImportResult
+
+    suspend fun importNovelFolderBatch(
+        treeUri: Uri,
+        targetParentCollectionId: String? = null,
+        onProgress: (BatchImportProgress) -> Unit = {},
+    ): BatchImportResult
 
     suspend fun updateComicReadingMode(bookId: String, mode: String?)
 

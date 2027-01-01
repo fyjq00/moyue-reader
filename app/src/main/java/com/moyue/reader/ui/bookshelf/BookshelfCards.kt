@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
@@ -279,9 +280,24 @@ internal fun CollectionGridTile(
                     .padding(6.dp),
             ) {
                 MiniCoverCollage(
-                    books = folder.books,
+                    books = folder.previewBooks,
                     modifier = Modifier.fillMaxSize(),
                 )
+                if (folder.subCollectionCount > 0) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
+                        shape = RoundedCornerShape(5.dp),
+                        modifier = Modifier.align(Alignment.TopEnd),
+                    ) {
+                        Text(
+                            text = "${folder.subCollectionCount}子集",
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                }
             }
         }
 
@@ -301,11 +317,20 @@ internal fun CollectionGridTile(
 
         Spacer(modifier = Modifier.height(2.dp))
 
+        val countLabel = when {
+            folder.subCollectionCount > 0 && folder.totalBookCount > 0 ->
+                "${folder.subCollectionCount}子集 · 共 ${folder.totalBookCount} 本"
+            folder.subCollectionCount > 0 ->
+                "${folder.subCollectionCount} 个子书集"
+            else ->
+                "共 ${folder.totalBookCount} 本"
+        }
         Text(
-            text = "共 ${folder.books.size} 本",
+            text = countLabel,
             style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -497,17 +522,23 @@ internal fun BookshelfCollectionListCard(
     folder: BookshelfEntry.CollectionFolder,
     onOpen: () -> Unit,
     onAddBooks: () -> Unit,
+    onCreateSubCollection: () -> Unit,
+    onMoveCollection: () -> Unit,
     onRename: () -> Unit,
     onDissolve: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
-    val previewTitles = remember(folder.books) {
-        if (folder.books.isEmpty()) {
-            "暂无书籍，点击可查看或添加"
+    val previewTitles = remember(folder.previewBooks, folder.totalBookCount, folder.subCollectionCount) {
+        if (folder.previewBooks.isEmpty()) {
+            if (folder.subCollectionCount > 0) {
+                "包含 ${folder.subCollectionCount} 个子书集，点击展开查看"
+            } else {
+                "暂无书籍，点击可查看或添加"
+            }
         } else {
-            val preview = folder.books.take(3).joinToString("、") { "《${it.displayTitle}》" }
-            if (folder.books.size > 3) "$preview 等" else preview
+            val preview = folder.previewBooks.take(3).joinToString("、") { "《${it.displayTitle}》" }
+            if (folder.totalBookCount > 3) "$preview 等" else preview
         }
     }
 
@@ -547,7 +578,7 @@ internal fun BookshelfCollectionListCard(
                         .padding(5.dp),
                 ) {
                     MiniCoverCollage(
-                        books = folder.books,
+                        books = folder.previewBooks,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -595,6 +626,14 @@ internal fun BookshelfCollectionListCard(
                                 menuExpanded = false
                                 onAddBooks()
                             },
+                            onCreateSubCollection = {
+                                menuExpanded = false
+                                onCreateSubCollection()
+                            },
+                            onMoveCollection = {
+                                menuExpanded = false
+                                onMoveCollection()
+                            },
                             onRename = {
                                 menuExpanded = false
                                 onRename()
@@ -607,8 +646,14 @@ internal fun BookshelfCollectionListCard(
                     }
                 }
 
+                val badgeText = when {
+                    folder.subCollectionCount > 0 ->
+                        "书集 · ${folder.subCollectionCount} 个子书集 · 共 ${folder.totalBookCount} 本"
+                    else ->
+                        "书集 · 共 ${folder.totalBookCount} 本书籍"
+                }
                 MetadataBadge(
-                    text = "书集 · 共 ${folder.books.size} 本书籍",
+                    text = badgeText,
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
@@ -904,6 +949,8 @@ private fun CollectionOverflowMenu(
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onAddBooks: () -> Unit,
+    onCreateSubCollection: () -> Unit,
+    onMoveCollection: () -> Unit,
     onRename: () -> Unit,
     onDissolve: () -> Unit,
 ) {
@@ -920,6 +967,16 @@ private fun CollectionOverflowMenu(
             text = { Text("添加书籍") },
             leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
             onClick = onAddBooks,
+        )
+        DropdownMenuItem(
+            text = { Text("新建子书集") },
+            leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
+            onClick = onCreateSubCollection,
+        )
+        DropdownMenuItem(
+            text = { Text("移动到其他书集") },
+            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null) },
+            onClick = onMoveCollection,
         )
         DropdownMenuItem(
             text = { Text("重命名书集") },

@@ -163,6 +163,135 @@ class BookshelfCollectionTest {
         assertEquals("book_b1", state.shelfEntries.single().key)
     }
 
+    @Test
+    fun `multi-level collections build tree entries, breadcrumbs, recursive counts, and path labels`() {
+        val rootCol = BookCollection(
+            id = "col-root",
+            name = "日漫合集",
+            createdAt = 100L,
+            updatedAt = 100L,
+            shelfType = com.moyue.reader.domain.model.BookshelfTab.COMIC.name,
+            parentId = null,
+        )
+        val midCol = BookCollection(
+            id = "col-mid",
+            name = "进击的巨人",
+            createdAt = 110L,
+            updatedAt = 110L,
+            shelfType = com.moyue.reader.domain.model.BookshelfTab.COMIC.name,
+            parentId = "col-root",
+        )
+        val leafCol = BookCollection(
+            id = "col-leaf",
+            name = "第一卷",
+            createdAt = 120L,
+            updatedAt = 120L,
+            shelfType = com.moyue.reader.domain.model.BookshelfTab.COMIC.name,
+            parentId = "col-mid",
+        )
+        assertEquals("col-mid", leafCol.toEntity().toDomain().parentId)
+
+        fun comic(id: String, title: String, colId: String?, added: Long) = Book(
+            id = id,
+            title = title,
+            author = "本地图集",
+            format = BookFormat.COMIC_FOLDER,
+            sourceFilePath = "",
+            contentFilePath = "/tmp/$id/manifest.json",
+            totalChapters = 20,
+            addedTime = added,
+            collectionId = colId,
+        )
+
+        val c1 = comic("c1", "第1话", "col-leaf", 300L)
+        val c2 = comic("c2", "第2话", "col-leaf", 290L)
+        val c10 = comic("c10", "第10话", "col-mid", 280L)
+
+        // 1. Root shelf shows only root collection with recursive count=3 and preview covers from descendants
+        val rootState = BookshelfViewModel.buildBookshelfUiState(
+            allBooks = listOf(c1, c2, c10),
+            collections = listOf(rootCol, midCol, leafCol),
+            settings = ReaderSettings(),
+            sortMode = BookshelfSortMode.NAME,
+            query = "",
+            isSearchActive = false,
+            activeCollectionId = null,
+            isImporting = false,
+            importingMessage = "",
+            chineseConverter = converter,
+            activeTab = com.moyue.reader.domain.model.BookshelfTab.COMIC,
+        )
+        assertEquals(1, rootState.shelfEntries.size)
+        val rootFolder = rootState.shelfEntries.single() as BookshelfEntry.CollectionFolder
+        assertEquals("col-root", rootFolder.collection.id)
+        assertEquals(1, rootFolder.subCollectionCount)
+        assertEquals(3, rootFolder.totalBookCount)
+        assertEquals(3, rootFolder.previewBooks.size)
+        assertEquals("日漫合集 / 进击的巨人 / 第一卷", rootState.collectionPathLabels["col-leaf"])
+        assertEquals(setOf("col-mid", "col-leaf"), rootState.collectionDescendantIds["col-root"])
+        assertEquals(listOf(0, 1, 2), rootState.collectionHierarchyOptions.map { it.depth })
+
+        // 2. Inside midCol: breadcrumbs = [root, mid], entries = [leafCol, c10]
+        val midState = BookshelfViewModel.buildBookshelfUiState(
+            allBooks = listOf(c1, c2, c10),
+            collections = listOf(rootCol, midCol, leafCol),
+            settings = ReaderSettings(),
+            sortMode = BookshelfSortMode.NAME,
+            query = "",
+            isSearchActive = false,
+            activeCollectionId = "col-mid",
+            isImporting = false,
+            importingMessage = "",
+            chineseConverter = converter,
+            activeTab = com.moyue.reader.domain.model.BookshelfTab.COMIC,
+        )
+        assertEquals(listOf("col-root", "col-mid"), midState.collectionBreadcrumbs.map { it.id })
+        assertEquals(1, midState.activeCollectionSubCollectionCount)
+        assertEquals(3, midState.activeCollectionTotalBookCount)
+        assertEquals(listOf("collection_col-leaf", "book_c10"), midState.activeCollectionEntries.map { it.key })
+
+        // 3. Inside leafCol with NAME sort: natural ordering puts 第1话 before 第2话
+        val leafState = BookshelfViewModel.buildBookshelfUiState(
+            allBooks = listOf(c2, c1, c10),
+            collections = listOf(rootCol, midCol, leafCol),
+            settings = ReaderSettings(),
+            sortMode = BookshelfSortMode.NAME,
+            query = "",
+            isSearchActive = false,
+            activeCollectionId = "col-leaf",
+            isImporting = false,
+            importingMessage = "",
+            chineseConverter = converter,
+            activeTab = com.moyue.reader.domain.model.BookshelfTab.COMIC,
+        )
+        assertEquals(listOf("col-root", "col-mid", "col-leaf"), leafState.collectionBreadcrumbs.map { it.id })
+        assertEquals(listOf("book_c1", "book_c2"), leafState.activeCollectionEntries.map { it.key })
+    }
+
+    @Test
+    fun `cyclic or dangling parentId collections degrade safely to root without crashing`() {
+        val colA = BookCollection(id = "a", name = "A", parentId = "b")
+        val colB = BookCollection(id = "b", name = "B", parentId = "a")
+        val colDangling = BookCollection(id = "c", name = "C", parentId = "missing")
+
+        val state = BookshelfViewModel.buildBookshelfUiState(
+            allBooks = emptyList(),
+            collections = listOf(colA, colB, colDangling),
+            settings = ReaderSettings(),
+            sortMode = BookshelfSortMode.NAME,
+            query = "",
+            isSearchActive = false,
+            activeCollectionId = "a",
+            isImporting = false,
+            importingMessage = "",
+            chineseConverter = converter,
+        )
+
+        // All 3 should appear safely at root instead of disappearing or infinite looping
+        assertEquals(3, state.shelfEntries.size)
+        assertEquals(listOf("a"), state.collectionBreadcrumbs.map { it.id })
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

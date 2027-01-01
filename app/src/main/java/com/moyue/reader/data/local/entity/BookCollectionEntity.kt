@@ -15,4 +15,6 @@ data class BookCollectionEntity(
     val updatedAt: Long,
     @ColumnInfo(name = "shelf_type")
     val shelfType: String = "NOVEL",
+    @ColumnInfo(name = "parent_id")
+    val parentId: String? = null,
 )
