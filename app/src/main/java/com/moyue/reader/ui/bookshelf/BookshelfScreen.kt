@@ -6,7 +6,11 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,7 +30,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -89,17 +95,30 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -115,6 +134,7 @@ import com.moyue.reader.domain.model.BookFormat
 import com.moyue.reader.domain.model.BookshelfLayoutMode
 import com.moyue.reader.domain.model.BookshelfTab
 import com.moyue.reader.domain.model.PreparedSharePayload
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -150,7 +170,12 @@ fun BookshelfScreen(
     var createCollectionParentId by remember { mutableStateOf<String?>(null) }
     var collectionPendingRename by remember { mutableStateOf<BookCollection?>(null) }
     var collectionPendingDissolve by remember { mutableStateOf<BookCollection?>(null) }
+    var collectionPendingDelete by remember { mutableStateOf<BookCollection?>(null) }
     var collectionForAddBooks by remember { mutableStateOf<BookCollection?>(null) }
+
+    val dragState = rememberBookshelfDragState()
+    var contentOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    var contentWidthPx by remember { mutableIntStateOf(0) }
 
     BackHandler(enabled = uiState.isSelectionMode) {
         viewModel.exitSelectionMode()
@@ -165,6 +190,10 @@ fun BookshelfScreen(
     val activeCollection = uiState.activeCollection
     val isGridMode = uiState.layoutMode == BookshelfLayoutMode.GRID
     val isComicTab = uiState.activeTab == BookshelfTab.COMIC
+
+    LaunchedEffect(uiState.isSelectionMode, uiState.isSearchActive, uiState.activeTab, activeCollection?.id) {
+        dragState.cancelDrag()
+    }
 
     val openMultipleDocumentsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -532,22 +561,35 @@ fun BookshelfScreen(
                                         },
                                     )
                                     DropdownMenuItem(
+                                        text = { Text("解散书集") },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Rounded.FolderDelete,
+                                                contentDescription = null,
+                                            )
+                                        },
+                                        onClick = {
+                                            showCollectionOverflowMenu = false
+                                            collectionPendingDissolve = activeCollection
+                                        },
+                                    )
+                                    DropdownMenuItem(
                                         text = {
                                             Text(
-                                                "解散书集",
+                                                "删除书集",
                                                 color = MaterialTheme.colorScheme.error,
                                             )
                                         },
                                         leadingIcon = {
                                             Icon(
-                                                Icons.Rounded.FolderDelete,
+                                                Icons.Rounded.DeleteOutline,
                                                 contentDescription = null,
                                                 tint = MaterialTheme.colorScheme.error,
                                             )
                                         },
                                         onClick = {
                                             showCollectionOverflowMenu = false
-                                            collectionPendingDissolve = activeCollection
+                                            collectionPendingDelete = activeCollection
                                         },
                                     )
                                 }
@@ -770,7 +812,11 @@ fun BookshelfScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .onGloballyPositioned { coords ->
+                    contentOriginInRoot = coords.positionInRoot()
+                    contentWidthPx = coords.size.width
+                },
         ) {
             val isSearching = uiState.searchQuery.isNotBlank()
 
@@ -803,6 +849,8 @@ fun BookshelfScreen(
                         CollectionBreadcrumbBar(
                             breadcrumbs = uiState.collectionBreadcrumbs,
                             collectionDisplayNames = uiState.collectionDisplayNames,
+                            dragState = dragState,
+                            collectionDescendantIds = uiState.collectionDescendantIds,
                             onRootClick = {
                                 if (!uiState.isSelectionMode) viewModel.closeCollection()
                             },
@@ -842,6 +890,8 @@ fun BookshelfScreen(
                                 isSelectionMode = uiState.isSelectionMode,
                                 selectedBookIds = uiState.selectedBookIds,
                                 collectionAllBookIds = uiState.collectionAllBookIds,
+                                collectionDescendantIds = uiState.collectionDescendantIds,
+                                dragState = dragState,
                                 onOpenBook = { book ->
                                     if (uiState.isSelectionMode) {
                                         viewModel.toggleBookSelection(book.id)
@@ -888,6 +938,15 @@ fun BookshelfScreen(
                                 onPackCollectionCbz = { viewModel.packCollectionComicFoldersToCbz(it.id) },
                                 onRenameCollection = { collectionPendingRename = it },
                                 onDissolveCollection = { collectionPendingDissolve = it },
+                                onDeleteCollection = { collectionPendingDelete = it },
+                                onDropItemIntoCollection = { dragged, targetCollectionId ->
+                                    when (dragged) {
+                                        is DraggedShelfItem.BookItem ->
+                                            viewModel.moveBookToCollection(dragged.item.book.id, targetCollectionId)
+                                        is DraggedShelfItem.CollectionItem ->
+                                            viewModel.moveCollectionToParent(dragged.folder.collection.id, targetCollectionId)
+                                    }
+                                },
                             )
                         }
                     }
@@ -924,6 +983,8 @@ fun BookshelfScreen(
                         isSelectionMode = uiState.isSelectionMode,
                         selectedBookIds = uiState.selectedBookIds,
                         collectionAllBookIds = uiState.collectionAllBookIds,
+                        collectionDescendantIds = uiState.collectionDescendantIds,
+                        dragState = dragState,
                         onOpenBook = { book ->
                             if (uiState.isSelectionMode) {
                                 viewModel.toggleBookSelection(book.id)
@@ -970,8 +1031,26 @@ fun BookshelfScreen(
                         onPackCollectionCbz = { viewModel.packCollectionComicFoldersToCbz(it.id) },
                         onRenameCollection = { collectionPendingRename = it },
                         onDissolveCollection = { collectionPendingDissolve = it },
+                        onDeleteCollection = { collectionPendingDelete = it },
+                        onDropItemIntoCollection = { dragged, targetCollectionId ->
+                            when (dragged) {
+                                is DraggedShelfItem.BookItem ->
+                                    viewModel.moveBookToCollection(dragged.item.book.id, targetCollectionId)
+                                is DraggedShelfItem.CollectionItem ->
+                                    viewModel.moveCollectionToParent(dragged.folder.collection.id, targetCollectionId)
+                            }
+                        },
                     )
                 }
+            }
+
+            dragState.draggedItem?.let { dragging ->
+                BookshelfDragOverlay(
+                    draggedItem = dragging,
+                    hoveredTarget = dragState.hoveredTarget,
+                    pointerInContainer = dragState.pointerInRoot - contentOriginInRoot,
+                    containerWidthPx = contentWidthPx,
+                )
             }
         }
     }
@@ -1177,6 +1256,7 @@ fun BookshelfScreen(
             },
             onRename = { collectionPendingRename = targetFolder.collection },
             onDissolve = { collectionPendingDissolve = targetFolder.collection },
+            onDelete = { collectionPendingDelete = targetFolder.collection },
         )
     }
 
@@ -1296,6 +1376,22 @@ fun BookshelfScreen(
             onConfirmDissolve = {
                 collectionPendingDissolve = null
                 viewModel.deleteCollection(target.id)
+            },
+        )
+    }
+
+    collectionPendingDelete?.let { target ->
+        val displayName = uiState.collectionDisplayNames[target.id] ?: target.name
+        val subCollectionCount = uiState.collectionDescendantIds[target.id].orEmpty().size
+        val totalBookCount = uiState.collectionBookCounts[target.id] ?: 0
+        ConfirmDeleteCollectionDialog(
+            collectionDisplayName = displayName,
+            subCollectionCount = subCollectionCount,
+            totalBookCount = totalBookCount,
+            onDismiss = { collectionPendingDelete = null },
+            onConfirmDelete = {
+                collectionPendingDelete = null
+                viewModel.deleteCollectionWithContents(target.id)
             },
         )
     }
@@ -1581,12 +1677,22 @@ private fun SortMenuItems(
 private fun CollectionBreadcrumbBar(
     breadcrumbs: List<BookCollection>,
     collectionDisplayNames: Map<String, String>,
+    dragState: BookshelfDragState,
+    collectionDescendantIds: Map<String, Set<String>>,
     onRootClick: () -> Unit,
     onCrumbClick: (BookCollection) -> Unit,
 ) {
     val scrollState = rememberScrollState()
     LaunchedEffect(breadcrumbs.size) {
         scrollState.animateScrollTo(scrollState.maxValue)
+    }
+
+    val rootDropKey = "breadcrumb_root"
+    val isRootDropCandidate = dragState.isValidTargetForCurrentDrag(null, collectionDescendantIds)
+    val isRootDropHovered = dragState.hoveredTarget?.key == rootDropKey
+
+    DisposableEffect(rootDropKey) {
+        onDispose { dragState.unregisterDropTarget(rootDropKey) }
     }
 
     Row(
@@ -1597,22 +1703,57 @@ private fun CollectionBreadcrumbBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            color = when {
+                isRootDropHovered -> MaterialTheme.colorScheme.primary
+                isRootDropCandidate -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                else -> MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+            border = when {
+                isRootDropHovered -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                isRootDropCandidate -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                else -> null
+            },
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier
+                .onGloballyPositioned { coords ->
+                    dragState.registerDropTarget(
+                        CollectionDropTarget(
+                            key = rootDropKey,
+                            targetCollectionId = null,
+                            label = "主书架",
+                            boundsInRoot = coords.boundsInRoot(),
+                        ),
+                    )
+                }
                 .clip(RoundedCornerShape(8.dp))
                 .clickable(onClick = onRootClick),
         ) {
             Text(
-                text = "主书架",
+                text = if (isRootDropHovered) "移回主书架" else "主书架",
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (isRootDropHovered) FontWeight.SemiBold else FontWeight.Normal,
+                color = when {
+                    isRootDropHovered -> MaterialTheme.colorScheme.onPrimary
+                    isRootDropCandidate -> MaterialTheme.colorScheme.onPrimaryContainer
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
         breadcrumbs.forEachIndexed { idx, col ->
             val isLast = idx == breadcrumbs.lastIndex
             val label = collectionDisplayNames[col.id] ?: col.name
+            val crumbDropKey = "breadcrumb_${col.id}"
+            val isCrumbDropCandidate = !isLast &&
+                dragState.isValidTargetForCurrentDrag(col.id, collectionDescendantIds)
+            val isCrumbDropHovered = !isLast && dragState.hoveredTarget?.key == crumbDropKey
+
+            if (!isLast) {
+                DisposableEffect(crumbDropKey) {
+                    onDispose { dragState.unregisterDropTarget(crumbDropKey) }
+                }
+            }
+
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,
                 contentDescription = null,
@@ -1622,24 +1763,46 @@ private fun CollectionBreadcrumbBar(
                     .size(16.dp),
             )
             Surface(
-                color = if (isLast) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerHigh
+                color = when {
+                    isCrumbDropHovered -> MaterialTheme.colorScheme.primary
+                    isCrumbDropCandidate -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                    isLast -> MaterialTheme.colorScheme.primaryContainer
+                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                border = when {
+                    isCrumbDropHovered -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                    isCrumbDropCandidate -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                    else -> null
                 },
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier
+                    .let { base ->
+                        if (!isLast) {
+                            base.onGloballyPositioned { coords ->
+                                dragState.registerDropTarget(
+                                    CollectionDropTarget(
+                                        key = crumbDropKey,
+                                        targetCollectionId = col.id,
+                                        label = label,
+                                        boundsInRoot = coords.boundsInRoot(),
+                                    ),
+                                )
+                            }
+                        } else {
+                            base
+                        }
+                    }
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = !isLast) { onCrumbClick(col) },
             ) {
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (isLast) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    fontWeight = if (isLast || isCrumbDropHovered) FontWeight.SemiBold else FontWeight.Normal,
+                    color = when {
+                        isCrumbDropHovered -> MaterialTheme.colorScheme.onPrimary
+                        isLast || isCrumbDropCandidate -> MaterialTheme.colorScheme.onPrimaryContainer
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1659,6 +1822,8 @@ private fun ShelfEntriesContent(
     isSelectionMode: Boolean,
     selectedBookIds: Set<String>,
     collectionAllBookIds: Map<String, Set<String>>,
+    collectionDescendantIds: Map<String, Set<String>>,
+    dragState: BookshelfDragState,
     onOpenBook: (Book) -> Unit,
     onBookLongPress: (BookshelfBookItem) -> Unit,
     onEditMetadata: (Book) -> Unit,
@@ -1677,116 +1842,353 @@ private fun ShelfEntriesContent(
     onPackCollectionCbz: (BookCollection) -> Unit,
     onRenameCollection: (BookCollection) -> Unit,
     onDissolveCollection: (BookCollection) -> Unit,
+    onDeleteCollection: (BookCollection) -> Unit,
+    onDropItemIntoCollection: (DraggedShelfItem, String?) -> Unit,
 ) {
-    if (isGridMode) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(3),
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            item(
-                key = "shelf_summary",
-                span = { GridItemSpan(maxLineSpan) },
-            ) {
-                ShelfSummaryHeader(summaryText = summaryText)
-            }
+    val dragEnabled = !isSelectionMode
+    val gridState = rememberLazyGridState()
+    val listState = rememberLazyListState()
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val autoScrollEdgePx = with(density) { 72.dp.toPx() }
+    val autoScrollMaxStepPx = with(density) { 18.dp.toPx() }
 
-            items(
-                items = entries,
-                key = { it.key },
-            ) { entry ->
-                when (entry) {
-                    is BookshelfEntry.CollectionFolder -> {
-                        val colBookIds = collectionAllBookIds[entry.collection.id].orEmpty()
-                        val selectedInCol = if (isSelectionMode) {
-                            colBookIds.count { it in selectedBookIds }
-                        } else {
-                            0
-                        }
-                        CollectionGridTile(
-                            folder = entry,
-                            isSelectionMode = isSelectionMode,
-                            selectedBookCount = selectedInCol,
-                            onOpen = { onOpenCollection(entry.collection) },
-                            onLongPress = { onCollectionLongPress(entry) },
-                        )
+    var shelfBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
+
+    val latestDescendantIds by rememberUpdatedState(collectionDescendantIds)
+    val latestOnBookLongPress by rememberUpdatedState(onBookLongPress)
+    val latestOnCollectionLongPress by rememberUpdatedState(onCollectionLongPress)
+    val latestOnDropItem by rememberUpdatedState(onDropItemIntoCollection)
+
+    // Smoothly auto-scroll when dragging near the top or bottom edge of the shelf viewport
+    LaunchedEffect(dragState.isDragging, isGridMode) {
+        if (!dragState.isDragging) return@LaunchedEffect
+        while (dragState.isDragging) {
+            val bounds = shelfBoundsInRoot
+            if (!bounds.isEmpty) {
+                val pointerY = dragState.pointerInRoot.y
+                val topDelta = pointerY - bounds.top
+                val bottomDelta = bounds.bottom - pointerY
+                val scrollAmount = when {
+                    topDelta in 0f..autoScrollEdgePx -> {
+                        val factor = 1f - (topDelta / autoScrollEdgePx)
+                        -autoScrollMaxStepPx * factor
                     }
-                    is BookshelfEntry.SingleBook -> {
-                        BookGridTile(
-                            item = entry.item,
-                            isSelectionMode = isSelectionMode,
-                            isSelected = entry.item.book.id in selectedBookIds,
-                            onOpen = { onOpenBook(entry.item.book) },
-                            onLongPress = { onBookLongPress(entry.item) },
-                        )
+                    bottomDelta in 0f..autoScrollEdgePx -> {
+                        val factor = 1f - (bottomDelta / autoScrollEdgePx)
+                        autoScrollMaxStepPx * factor
+                    }
+                    else -> 0f
+                }
+                if (scrollAmount != 0f) {
+                    if (isGridMode) {
+                        gridState.scrollBy(scrollAmount)
+                    } else {
+                        listState.scrollBy(scrollAmount)
+                    }
+                    dragState.updateDrag(dragState.pointerInRoot, latestDescendantIds)
+                }
+            }
+            delay(16L)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                shelfBoundsInRoot = coords.boundsInRoot()
+            }
+            .pointerInput(dragEnabled) {
+                if (!dragEnabled) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downRoot = shelfBoundsInRoot.topLeft + down.position
+                    val hit = BookshelfDragTargetResolver.findDraggableAt(
+                        pointerInRoot = downRoot,
+                        sources = dragState.draggableSources.values,
+                    ) ?: return@awaitEachGesture
+
+                    val longPress = awaitUnmovedLongPress(
+                        down = down,
+                        touchSlop = viewConfiguration.touchSlop,
+                    ) ?: return@awaitEachGesture
+
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    dragState.pendingLongPressKey = hit.item.key
+
+                    val startPos = longPress.position
+                    val dragThreshold = viewConfiguration.touchSlop * 0.75f
+                    var dragStarted = false
+                    var canceled = false
+
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change == null) {
+                            canceled = true
+                            break
+                        }
+                        if (!change.pressed) {
+                            change.consume()
+                            break
+                        }
+                        change.consume()
+                        val currentRoot = shelfBoundsInRoot.topLeft + change.position
+                        if (!dragStarted) {
+                            if ((change.position - startPos).getDistance() >= dragThreshold) {
+                                dragStarted = true
+                                dragState.startDrag(
+                                    item = hit.item,
+                                    initialPointerInRoot = currentRoot,
+                                    collectionDescendantIds = latestDescendantIds,
+                                )
+                            }
+                        } else {
+                            val enteredNewTarget = dragState.updateDrag(
+                                newPointerInRoot = currentRoot,
+                                collectionDescendantIds = latestDescendantIds,
+                            )
+                            if (enteredNewTarget) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                    }
+
+                    if (dragStarted) {
+                        if (canceled) {
+                            dragState.cancelDrag()
+                        } else {
+                            val dropResult = dragState.endDrag()
+                            if (dropResult != null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                latestOnDropItem(dropResult.first, dropResult.second.targetCollectionId)
+                            }
+                        }
+                    } else {
+                        dragState.pendingLongPressKey = null
+                        if (!canceled) {
+                            when (val pressed = hit.item) {
+                                is DraggedShelfItem.BookItem -> latestOnBookLongPress(pressed.item)
+                                is DraggedShelfItem.CollectionItem -> latestOnCollectionLongPress(pressed.folder)
+                            }
+                        }
+                    }
+                }
+            },
+    ) {
+        if (isGridMode) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                state = gridState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                item(
+                    key = "shelf_summary",
+                    span = { GridItemSpan(maxLineSpan) },
+                ) {
+                    ShelfSummaryHeader(summaryText = summaryText)
+                }
+
+                items(
+                    items = entries,
+                    key = { it.key },
+                ) { entry ->
+                    when (entry) {
+                        is BookshelfEntry.CollectionFolder -> {
+                            val colBookIds = collectionAllBookIds[entry.collection.id].orEmpty()
+                            val selectedInCol = if (isSelectionMode) {
+                                colBookIds.count { it in selectedBookIds }
+                            } else {
+                                0
+                            }
+                            val dragKey = entry.key
+                            val dropKey = "folder_${entry.collection.id}"
+                            DisposableEffect(dragKey, dropKey) {
+                                onDispose {
+                                    dragState.unregisterDraggableSource(dragKey)
+                                    dragState.unregisterDropTarget(dropKey)
+                                }
+                            }
+                            val isDropCandidate = dragState.isValidTargetForCurrentDrag(
+                                targetCollectionId = entry.collection.id,
+                                collectionDescendantIds = collectionDescendantIds,
+                            )
+                            val isDropHovered = dragState.hoveredTarget?.key == dropKey
+                            CollectionGridTile(
+                                folder = entry,
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    val bounds = coords.boundsInRoot()
+                                    dragState.registerDraggableSource(
+                                        DraggableShelfBounds(
+                                            item = DraggedShelfItem.CollectionItem(entry),
+                                            boundsInRoot = bounds,
+                                        ),
+                                    )
+                                    dragState.registerDropTarget(
+                                        CollectionDropTarget(
+                                            key = dropKey,
+                                            targetCollectionId = entry.collection.id,
+                                            label = entry.displayName,
+                                            boundsInRoot = bounds,
+                                        ),
+                                    )
+                                },
+                                isSelectionMode = isSelectionMode,
+                                selectedBookCount = selectedInCol,
+                                dragEnabled = dragEnabled,
+                                isBeingDragged = dragState.draggedItem?.key == dragKey,
+                                isPendingLongPress = dragState.pendingLongPressKey == dragKey,
+                                isDropCandidate = isDropCandidate,
+                                isDropHovered = isDropHovered,
+                                onOpen = { onOpenCollection(entry.collection) },
+                                onLongPress = { onCollectionLongPress(entry) },
+                            )
+                        }
+                        is BookshelfEntry.SingleBook -> {
+                            val dragKey = entry.key
+                            DisposableEffect(dragKey) {
+                                onDispose { dragState.unregisterDraggableSource(dragKey) }
+                            }
+                            BookGridTile(
+                                item = entry.item,
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    dragState.registerDraggableSource(
+                                        DraggableShelfBounds(
+                                            item = DraggedShelfItem.BookItem(entry.item),
+                                            boundsInRoot = coords.boundsInRoot(),
+                                        ),
+                                    )
+                                },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = entry.item.book.id in selectedBookIds,
+                                dragEnabled = dragEnabled,
+                                isBeingDragged = dragState.draggedItem?.key == dragKey,
+                                isPendingLongPress = dragState.pendingLongPressKey == dragKey,
+                                onOpen = { onOpenBook(entry.item.book) },
+                                onLongPress = { onBookLongPress(entry.item) },
+                            )
+                        }
                     }
                 }
             }
-        }
-    } else {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item(key = "shelf_summary") {
-                ShelfSummaryHeader(summaryText = summaryText)
-            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item(key = "shelf_summary") {
+                    ShelfSummaryHeader(summaryText = summaryText)
+                }
 
-            items(
-                items = entries,
-                key = { it.key },
-            ) { entry ->
-                when (entry) {
-                    is BookshelfEntry.CollectionFolder -> {
-                        val colBookIds = collectionAllBookIds[entry.collection.id].orEmpty()
-                        val selectedInCol = if (isSelectionMode) {
-                            colBookIds.count { it in selectedBookIds }
-                        } else {
-                            0
+                items(
+                    items = entries,
+                    key = { it.key },
+                ) { entry ->
+                    when (entry) {
+                        is BookshelfEntry.CollectionFolder -> {
+                            val colBookIds = collectionAllBookIds[entry.collection.id].orEmpty()
+                            val selectedInCol = if (isSelectionMode) {
+                                colBookIds.count { it in selectedBookIds }
+                            } else {
+                                0
+                            }
+                            val dragKey = entry.key
+                            val dropKey = "folder_${entry.collection.id}"
+                            DisposableEffect(dragKey, dropKey) {
+                                onDispose {
+                                    dragState.unregisterDraggableSource(dragKey)
+                                    dragState.unregisterDropTarget(dropKey)
+                                }
+                            }
+                            val isDropCandidate = dragState.isValidTargetForCurrentDrag(
+                                targetCollectionId = entry.collection.id,
+                                collectionDescendantIds = collectionDescendantIds,
+                            )
+                            val isDropHovered = dragState.hoveredTarget?.key == dropKey
+                            BookshelfCollectionListCard(
+                                folder = entry,
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    val bounds = coords.boundsInRoot()
+                                    dragState.registerDraggableSource(
+                                        DraggableShelfBounds(
+                                            item = DraggedShelfItem.CollectionItem(entry),
+                                            boundsInRoot = bounds,
+                                        ),
+                                    )
+                                    dragState.registerDropTarget(
+                                        CollectionDropTarget(
+                                            key = dropKey,
+                                            targetCollectionId = entry.collection.id,
+                                            label = entry.displayName,
+                                            boundsInRoot = bounds,
+                                        ),
+                                    )
+                                },
+                                isSelectionMode = isSelectionMode,
+                                selectedBookCount = selectedInCol,
+                                dragEnabled = dragEnabled,
+                                isBeingDragged = dragState.draggedItem?.key == dragKey,
+                                isPendingLongPress = dragState.pendingLongPressKey == dragKey,
+                                isDropCandidate = isDropCandidate,
+                                isDropHovered = isDropHovered,
+                                onOpen = { onOpenCollection(entry.collection) },
+                                onAddBooks = { onAddBooksToCollection(entry.collection) },
+                                onCreateSubCollection = { onCreateSubCollection(entry.collection) },
+                                onMoveCollection = { onMoveCollection(entry.collection) },
+                                onPackCbz = if (entry.comicFolderBookCount > 0) {
+                                    { onPackCollectionCbz(entry.collection) }
+                                } else {
+                                    null
+                                },
+                                onRename = { onRenameCollection(entry.collection) },
+                                onDissolve = { onDissolveCollection(entry.collection) },
+                                onDelete = { onDeleteCollection(entry.collection) },
+                            )
                         }
-                        BookshelfCollectionListCard(
-                            folder = entry,
-                            isSelectionMode = isSelectionMode,
-                            selectedBookCount = selectedInCol,
-                            onOpen = { onOpenCollection(entry.collection) },
-                            onAddBooks = { onAddBooksToCollection(entry.collection) },
-                            onCreateSubCollection = { onCreateSubCollection(entry.collection) },
-                            onMoveCollection = { onMoveCollection(entry.collection) },
-                            onPackCbz = if (entry.comicFolderBookCount > 0) {
-                                { onPackCollectionCbz(entry.collection) }
-                            } else {
-                                null
-                            },
-                            onRename = { onRenameCollection(entry.collection) },
-                            onDissolve = { onDissolveCollection(entry.collection) },
-                        )
-                    }
-                    is BookshelfEntry.SingleBook -> {
-                        BookshelfBookCard(
-                            item = entry.item,
-                            isSelectionMode = isSelectionMode,
-                            isSelected = entry.item.book.id in selectedBookIds,
-                            onOpen = { onOpenBook(entry.item.book) },
-                            onEditMetadata = { onEditMetadata(entry.item.book) },
-                            onEditTxt = if (entry.item.book.format == BookFormat.TXT) {
-                                { onEditTxtBook(entry.item.book) }
-                            } else {
-                                null
-                            },
-                            onPackToCbz = if (entry.item.book.format == BookFormat.COMIC_FOLDER) {
-                                { onPackBookToCbz(entry.item.book) }
-                            } else {
-                                null
-                            },
-                            onExport = { onExportBook(entry.item.book) },
-                            onShare = { onShareBook(entry.item.book) },
-                            onEnterMultiSelect = { onEnterMultiSelect(entry.item.book) },
-                            onMoveToCollection = { onMoveToCollection(entry.item) },
-                            onRequestDelete = { onRequestDeleteBook(entry.item.book) },
-                        )
+                        is BookshelfEntry.SingleBook -> {
+                            val dragKey = entry.key
+                            DisposableEffect(dragKey) {
+                                onDispose { dragState.unregisterDraggableSource(dragKey) }
+                            }
+                            BookshelfBookCard(
+                                item = entry.item,
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    dragState.registerDraggableSource(
+                                        DraggableShelfBounds(
+                                            item = DraggedShelfItem.BookItem(entry.item),
+                                            boundsInRoot = coords.boundsInRoot(),
+                                        ),
+                                    )
+                                },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = entry.item.book.id in selectedBookIds,
+                                isBeingDragged = dragState.draggedItem?.key == dragKey,
+                                isPendingLongPress = dragState.pendingLongPressKey == dragKey,
+                                onOpen = { onOpenBook(entry.item.book) },
+                                onEditMetadata = { onEditMetadata(entry.item.book) },
+                                onEditTxt = if (entry.item.book.format == BookFormat.TXT) {
+                                    { onEditTxtBook(entry.item.book) }
+                                } else {
+                                    null
+                                },
+                                onPackToCbz = if (entry.item.book.format == BookFormat.COMIC_FOLDER) {
+                                    { onPackBookToCbz(entry.item.book) }
+                                } else {
+                                    null
+                                },
+                                onExport = { onExportBook(entry.item.book) },
+                                onShare = { onShareBook(entry.item.book) },
+                                onEnterMultiSelect = { onEnterMultiSelect(entry.item.book) },
+                                onMoveToCollection = { onMoveToCollection(entry.item) },
+                                onRequestDelete = { onRequestDeleteBook(entry.item.book) },
+                            )
+                        }
                     }
                 }
             }

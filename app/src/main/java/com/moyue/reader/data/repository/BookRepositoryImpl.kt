@@ -37,10 +37,12 @@ import com.moyue.reader.domain.model.BookFormat
 import com.moyue.reader.domain.model.BookshelfTab
 import com.moyue.reader.domain.model.Bookmark
 import com.moyue.reader.domain.model.Chapter
+import com.moyue.reader.domain.model.DeleteCollectionResult
 import com.moyue.reader.domain.model.PreparedSharePayload
 import com.moyue.reader.domain.model.SearchHistory
 import com.moyue.reader.domain.model.SearchQuery
 import com.moyue.reader.domain.model.SearchState
+import com.moyue.reader.domain.model.collectSubtreeCollectionIds
 import com.moyue.reader.domain.repository.BookRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -181,6 +183,47 @@ class BookRepositoryImpl(
             }
         }
     }
+
+    override suspend fun deleteCollectionWithContents(collectionId: String): DeleteCollectionResult =
+        withContext(Dispatchers.IO) {
+            val allCollections = database.bookCollectionDao().getAll().map { it.toDomain() }
+            val target = allCollections.firstOrNull { it.id == collectionId }
+                ?: return@withContext DeleteCollectionResult(
+                    deletedCollectionCount = 0,
+                    deletedBookCount = 0,
+                )
+
+            val subtreeIds = collectSubtreeCollectionIds(collectionId, allCollections)
+            val parentId = target.parentId?.takeIf { pid ->
+                pid !in subtreeIds && allCollections.any { it.id == pid }
+            }
+            val booksToDelete = database.bookDao().getAll().filter { book ->
+                book.collectionId != null && book.collectionId in subtreeIds
+            }
+            val now = System.currentTimeMillis()
+
+            database.withTransaction {
+                for (book in booksToDelete) {
+                    database.bookDao().deleteById(book.id)
+                }
+                for (colId in subtreeIds) {
+                    database.bookCollectionDao().deleteById(colId)
+                }
+                if (parentId != null) {
+                    database.bookCollectionDao().updateUpdatedAt(parentId, now)
+                }
+            }
+
+            for (book in booksToDelete) {
+                evictBookFromCache(book.id)
+                cleanupPrivateBookFiles(book.id, book)
+            }
+
+            DeleteCollectionResult(
+                deletedCollectionCount = subtreeIds.size,
+                deletedBookCount = booksToDelete.size,
+            )
+        }
 
     override suspend fun moveBookToCollection(bookId: String, collectionId: String?) {
         withContext(Dispatchers.IO) {
@@ -1962,19 +2005,22 @@ class BookRepositoryImpl(
             val book = database.bookDao().getById(bookId)
             database.bookDao().deleteById(bookId)
             evictBookFromCache(bookId)
-
-            val privateRoot = context.filesDir.absolutePath
-            if (book != null) {
-                if (book.contentFilePath.isNotBlank() && book.contentFilePath.startsWith(privateRoot)) {
-                    File(book.contentFilePath).parentFile?.deleteRecursively()
-                }
-                if (book.sourceFilePath.isNotBlank() && book.sourceFilePath.startsWith(privateRoot)) {
-                    File(book.sourceFilePath).parentFile?.deleteRecursively()
-                }
-            }
-            File(context.filesDir, "books/$bookId").deleteRecursively()
-            File(context.cacheDir, "comic_pages/$bookId").deleteRecursively()
+            cleanupPrivateBookFiles(bookId, book)
         }
+    }
+
+    private fun cleanupPrivateBookFiles(bookId: String, book: BookEntity?) {
+        val privateRoot = context.filesDir.absolutePath
+        if (book != null) {
+            if (book.contentFilePath.isNotBlank() && book.contentFilePath.startsWith(privateRoot)) {
+                File(book.contentFilePath).parentFile?.deleteRecursively()
+            }
+            if (book.sourceFilePath.isNotBlank() && book.sourceFilePath.startsWith(privateRoot)) {
+                File(book.sourceFilePath).parentFile?.deleteRecursively()
+            }
+        }
+        File(context.filesDir, "books/$bookId").deleteRecursively()
+        File(context.cacheDir, "comic_pages/$bookId").deleteRecursively()
     }
 
     override fun observeBookmarks(bookId: String): Flow<List<Bookmark>> =

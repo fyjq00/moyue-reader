@@ -529,7 +529,46 @@ internal fun ConfirmDissolveCollectionDialog(
         },
         confirmButton = {
             TextButton(onClick = onConfirmDissolve) {
-                Text("解散书集", color = MaterialTheme.colorScheme.error)
+                Text("解散书集", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+@Composable
+internal fun ConfirmDeleteCollectionDialog(
+    collectionDisplayName: String,
+    subCollectionCount: Int,
+    totalBookCount: Int,
+    onDismiss: () -> Unit,
+    onConfirmDelete: () -> Unit,
+) {
+    val message = when {
+        subCollectionCount > 0 && totalBookCount > 0 ->
+            "确定要彻底删除书集「$collectionDisplayName」吗？\n\n" +
+                "将同时删除其中的 $subCollectionCount 个子书集和 $totalBookCount 本书籍记录及本地缓存（直连手机外部路径的原文件不会被删除），此操作不可恢复。"
+        totalBookCount > 0 ->
+            "确定要彻底删除书集「$collectionDisplayName」吗？\n\n" +
+                "将同时删除其中的 $totalBookCount 本书籍记录及本地缓存（直连手机外部路径的原文件不会被删除），此操作不可恢复。"
+        subCollectionCount > 0 ->
+            "确定要彻底删除书集「$collectionDisplayName」吗？\n\n" +
+                "将同时删除其中的 $subCollectionCount 个子书集，此操作不可恢复。"
+        else ->
+            "确定要删除空书集「$collectionDisplayName」吗？"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("删除书集") },
+        text = { Text(message) },
+        confirmButton = {
+            TextButton(onClick = onConfirmDelete) {
+                Text("删除书集", color = MaterialTheme.colorScheme.error)
             }
         },
         dismissButton = {
@@ -834,6 +873,7 @@ internal fun CollectionActionsBottomSheet(
     onPackCbz: (() -> Unit)? = null,
     onRename: () -> Unit,
     onDissolve: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -939,12 +979,37 @@ internal fun CollectionActionsBottomSheet(
             )
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
             ListItem(
-                headlineContent = {
-                    Text("解散书集", color = MaterialTheme.colorScheme.error)
-                },
+                headlineContent = { Text("解散书集") },
+                supportingContent = { Text("保留内部书籍与子书集，仅移除当前书集壳") },
                 leadingContent = {
                     Icon(
                         Icons.Rounded.FolderDelete,
+                        contentDescription = null,
+                    )
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onDissolve()
+                },
+            )
+            ListItem(
+                headlineContent = {
+                    Text("删除书集", color = MaterialTheme.colorScheme.error)
+                },
+                supportingContent = {
+                    Text(
+                        text = if (folder.totalBookCount > 0 || folder.subCollectionCount > 0) {
+                            "连同内部子书集和书籍记录及缓存一并删除（不删外部原文件）"
+                        } else {
+                            "永久删除该空书集"
+                        },
+                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.8f),
+                    )
+                },
+                leadingContent = {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.error,
                     )
@@ -952,7 +1017,7 @@ internal fun CollectionActionsBottomSheet(
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 modifier = Modifier.clickable {
                     onDismiss()
-                    onDissolve()
+                    onDelete()
                 },
             )
         }

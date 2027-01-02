@@ -7,6 +7,7 @@ import com.moyue.reader.domain.model.BatchImportResult
 import com.moyue.reader.domain.model.BatchPackCbzResult
 import com.moyue.reader.domain.model.Book
 import com.moyue.reader.domain.model.BookCollection
+import com.moyue.reader.domain.model.DeleteCollectionResult
 import com.moyue.reader.domain.model.Bookmark
 import com.moyue.reader.domain.model.Chapter
 import com.moyue.reader.domain.model.PreparedSharePayload
@@ -38,6 +39,8 @@ interface BookRepository {
     suspend fun moveCollectionToParent(collectionId: String, parentId: String?)
 
     suspend fun deleteCollection(collectionId: String)
+
+    suspend fun deleteCollectionWithContents(collectionId: String): DeleteCollectionResult
 
     suspend fun moveBookToCollection(bookId: String, collectionId: String?)
 

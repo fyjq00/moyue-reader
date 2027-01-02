@@ -1,6 +1,7 @@
 package com.moyue.reader.ui.bookshelf
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -61,6 +62,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -128,9 +130,13 @@ private val LiteraryCoverPalettes = listOf(
 @Composable
 internal fun BookGridTile(
     item: BookshelfBookItem,
+    modifier: Modifier = Modifier,
     collectionTag: String? = null,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
+    dragEnabled: Boolean = false,
+    isBeingDragged: Boolean = false,
+    isPendingLongPress: Boolean = false,
     onOpen: () -> Unit,
     onLongPress: () -> Unit,
 ) {
@@ -151,15 +157,31 @@ internal fun BookGridTile(
         MaterialTheme.colorScheme.outlineVariant
     }
     val borderWidth = if (isSelectionMode && isSelected) 2.2.dp else 0.8.dp
+    val scale by animateFloatAsState(
+        targetValue = if (isPendingLongPress) 1.04f else 1f,
+        label = "book_tile_scale",
+    )
+    val tileModifier = modifier
+        .fillMaxWidth()
+        .graphicsLayer {
+            alpha = if (isBeingDragged) 0.32f else 1f
+            scaleX = scale
+            scaleY = scale
+        }
+        .clip(RoundedCornerShape(10.dp))
+        .let { base ->
+            if (dragEnabled) {
+                base.clickable(onClick = onOpen)
+            } else {
+                base.combinedClickable(
+                    onClick = onOpen,
+                    onLongClick = onLongPress,
+                )
+            }
+        }
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .combinedClickable(
-                onClick = onOpen,
-                onLongClick = onLongPress,
-            ),
+        modifier = tileModifier,
     ) {
         Box(
             modifier = Modifier
@@ -274,38 +296,74 @@ internal fun BookGridTile(
 @Composable
 internal fun CollectionGridTile(
     folder: BookshelfEntry.CollectionFolder,
+    modifier: Modifier = Modifier,
     isSelectionMode: Boolean = false,
     selectedBookCount: Int = 0,
+    dragEnabled: Boolean = false,
+    isBeingDragged: Boolean = false,
+    isPendingLongPress: Boolean = false,
+    isDropCandidate: Boolean = false,
+    isDropHovered: Boolean = false,
     onOpen: () -> Unit,
     onLongPress: () -> Unit,
 ) {
     val folderShape = RoundedCornerShape(10.dp)
     val isAllSelected = folder.totalBookCount > 0 && selectedBookCount >= folder.totalBookCount
     val isPartialSelected = selectedBookCount > 0 && !isAllSelected
-    val borderColor = if (isSelectionMode && (isAllSelected || isPartialSelected)) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.outlineVariant
+    val borderColor = when {
+        isDropHovered -> MaterialTheme.colorScheme.primary
+        isDropCandidate -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+        isSelectionMode && (isAllSelected || isPartialSelected) -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.outlineVariant
     }
-    val borderWidth = if (isSelectionMode && (isAllSelected || isPartialSelected)) 2.dp else 1.dp
+    val borderWidth = when {
+        isDropHovered -> 2.6.dp
+        isDropCandidate -> 1.5.dp
+        isSelectionMode && (isAllSelected || isPartialSelected) -> 2.dp
+        else -> 1.dp
+    }
+    val scale by animateFloatAsState(
+        targetValue = when {
+            isDropHovered -> 1.05f
+            isPendingLongPress -> 1.04f
+            else -> 1f
+        },
+        label = "collection_tile_scale",
+    )
+    val tileModifier = modifier
+        .fillMaxWidth()
+        .graphicsLayer {
+            alpha = if (isBeingDragged) 0.32f else 1f
+            scaleX = scale
+            scaleY = scale
+        }
+        .clip(RoundedCornerShape(10.dp))
+        .let { base ->
+            if (dragEnabled) {
+                base.clickable(onClick = onOpen)
+            } else {
+                base.combinedClickable(
+                    onClick = onOpen,
+                    onLongClick = onLongPress,
+                )
+            }
+        }
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .combinedClickable(
-                onClick = onOpen,
-                onLongClick = onLongPress,
-            ),
+        modifier = tileModifier,
     ) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.72f),
             shape = folderShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            color = if (isDropHovered) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
             border = BorderStroke(borderWidth, borderColor),
-            tonalElevation = 1.dp,
+            tonalElevation = if (isDropHovered) 4.dp else 1.dp,
         ) {
             Box(
                 modifier = Modifier
@@ -323,7 +381,21 @@ internal fun CollectionGridTile(
                         modifier = Modifier.align(Alignment.TopStart),
                     )
                 }
-                if (folder.subCollectionCount > 0) {
+                if (isDropHovered) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.align(Alignment.Center),
+                    ) {
+                        Text(
+                            text = "松手移入",
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                } else if (folder.subCollectionCount > 0) {
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
                         shape = RoundedCornerShape(5.dp),
@@ -378,9 +450,12 @@ internal fun CollectionGridTile(
 @Composable
 internal fun BookshelfBookCard(
     item: BookshelfBookItem,
+    modifier: Modifier = Modifier,
     collectionTag: String? = null,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
+    isBeingDragged: Boolean = false,
+    isPendingLongPress: Boolean = false,
     onOpen: () -> Unit,
     onEditMetadata: () -> Unit,
     onEditTxt: (() -> Unit)? = null,
@@ -408,10 +483,19 @@ internal fun BookshelfBookCard(
         BookFormat.TXT -> "TXT · ${book.detectedCharset}"
         else -> book.format.badgeLabel
     }
+    val scale by animateFloatAsState(
+        targetValue = if (isPendingLongPress) 1.02f else 1f,
+        label = "book_card_scale",
+    )
 
     Card(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                alpha = if (isBeingDragged) 0.32f else 1f
+                scaleX = scale
+                scaleY = scale
+            }
             .clickable(onClick = onOpen),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
@@ -603,8 +687,14 @@ internal fun BookshelfBookCard(
 @Composable
 internal fun BookshelfCollectionListCard(
     folder: BookshelfEntry.CollectionFolder,
+    modifier: Modifier = Modifier,
     isSelectionMode: Boolean = false,
     selectedBookCount: Int = 0,
+    dragEnabled: Boolean = false,
+    isBeingDragged: Boolean = false,
+    isPendingLongPress: Boolean = false,
+    isDropCandidate: Boolean = false,
+    isDropHovered: Boolean = false,
     onOpen: () -> Unit,
     onAddBooks: () -> Unit,
     onCreateSubCollection: () -> Unit,
@@ -612,10 +702,19 @@ internal fun BookshelfCollectionListCard(
     onPackCbz: (() -> Unit)? = null,
     onRename: () -> Unit,
     onDissolve: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val isAllSelected = folder.totalBookCount > 0 && selectedBookCount >= folder.totalBookCount
     val isHighlighted = isSelectionMode && selectedBookCount > 0
+    val scale by animateFloatAsState(
+        targetValue = when {
+            isDropHovered -> 1.02f
+            isPendingLongPress -> 1.02f
+            else -> 1f
+        },
+        label = "collection_card_scale",
+    )
 
     val previewTitles = remember(folder.previewBooks, folder.totalBookCount, folder.subCollectionCount) {
         if (folder.previewBooks.isEmpty()) {
@@ -630,27 +729,46 @@ internal fun BookshelfCollectionListCard(
         }
     }
 
+    val cardModifier = modifier
+        .fillMaxWidth()
+        .graphicsLayer {
+            alpha = if (isBeingDragged) 0.32f else 1f
+            scaleX = scale
+            scaleY = scale
+        }
+        .let { base ->
+            if (dragEnabled) {
+                base.clickable(onClick = onOpen)
+            } else {
+                base.combinedClickable(
+                    onClick = onOpen,
+                    onLongClick = { if (!isSelectionMode) menuExpanded = true },
+                )
+            }
+        }
+
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .combinedClickable(
-                onClick = onOpen,
-                onLongClick = { if (!isSelectionMode) menuExpanded = true },
-            ),
+        modifier = cardModifier,
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (isHighlighted) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerLow
+            containerColor = when {
+                isDropHovered -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                isHighlighted -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                else -> MaterialTheme.colorScheme.surfaceContainerLow
             },
         ),
         border = BorderStroke(
-            width = if (isHighlighted) 1.8.dp else 1.dp,
-            color = if (isHighlighted) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
+            width = when {
+                isDropHovered -> 2.4.dp
+                isDropCandidate -> 1.5.dp
+                isHighlighted -> 1.8.dp
+                else -> 1.dp
+            },
+            color = when {
+                isDropHovered -> MaterialTheme.colorScheme.primary
+                isDropCandidate -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                isHighlighted -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.outlineVariant
             },
         ),
     ) {
@@ -754,12 +872,17 @@ internal fun BookshelfCollectionListCard(
                                     menuExpanded = false
                                     onDissolve()
                                 },
+                                onDelete = {
+                                    menuExpanded = false
+                                    onDelete()
+                                },
                             )
                         }
                     }
                 }
 
                 val badgeText = when {
+                    isDropHovered -> "松手移入此书集"
                     folder.subCollectionCount > 0 ->
                         "书集 · ${folder.subCollectionCount} 个子书集 · 共 ${folder.totalBookCount} 本"
                     else ->
@@ -767,8 +890,16 @@ internal fun BookshelfCollectionListCard(
                 }
                 MetadataBadge(
                     text = badgeText,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    containerColor = if (isDropHovered) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
+                    contentColor = if (isDropHovered) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    },
                 )
 
                 Text(
@@ -1128,6 +1259,7 @@ private fun CollectionOverflowMenu(
     onPackCbz: (() -> Unit)?,
     onRename: () -> Unit,
     onDissolve: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     DropdownMenu(
         expanded = expanded,
@@ -1167,15 +1299,25 @@ private fun CollectionOverflowMenu(
         )
         HorizontalDivider()
         DropdownMenuItem(
-            text = { Text("解散书集", color = MaterialTheme.colorScheme.error) },
+            text = { Text("解散书集") },
             leadingIcon = {
                 Icon(
                     Icons.Rounded.FolderDelete,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error,
                 )
             },
             onClick = onDissolve,
+        )
+        DropdownMenuItem(
+            text = { Text("删除书集", color = MaterialTheme.colorScheme.error) },
+            leadingIcon = {
+                Icon(
+                    Icons.Rounded.DeleteOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            onClick = onDelete,
         )
     }
 }

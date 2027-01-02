@@ -18,6 +18,7 @@ import com.moyue.reader.domain.model.BookshelfLayoutMode
 import com.moyue.reader.domain.model.BookshelfTab
 import com.moyue.reader.domain.model.PreparedSharePayload
 import com.moyue.reader.domain.model.ReaderSettings
+import com.moyue.reader.domain.model.collectSubtreeCollectionIds
 import com.moyue.reader.domain.repository.BookRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -359,14 +360,23 @@ class BookshelfViewModel(
     }
 
     fun moveCollectionToParent(collectionId: String, parentId: String?) {
+        val state = uiState.value
+        val sourceName = state.collectionDisplayNames[collectionId]
+            ?: state.collections.firstOrNull { it.id == collectionId }?.name
+        val targetName = parentId?.let { pid ->
+            state.collectionDisplayNames[pid]
+                ?: state.collections.firstOrNull { it.id == pid }?.name
+        }
         viewModelScope.launch {
             runCatching {
                 bookRepository.moveCollectionToParent(collectionId, parentId)
             }.onSuccess {
-                val msg = if (parentId == null) {
-                    "已将书集移回主书架"
-                } else {
-                    "已移入目标书集"
+                val msg = when {
+                    parentId == null && sourceName != null -> "已将「$sourceName」移回主书架"
+                    parentId == null -> "已将书集移回主书架"
+                    sourceName != null && targetName != null -> "已将「$sourceName」移入「$targetName」"
+                    targetName != null -> "已移入「$targetName」"
+                    else -> "已移入目标书集"
                 }
                 _events.tryEmit(msg)
             }.onFailure { error ->
@@ -398,15 +408,62 @@ class BookshelfViewModel(
         }
     }
 
+    fun deleteCollectionWithContents(collectionId: String) {
+        val state = uiState.value
+        val currentCollections = state.collections
+        val target = currentCollections.firstOrNull { it.id == collectionId }
+        val targetName = state.collectionDisplayNames[collectionId] ?: target?.name ?: "书集"
+        val subtreeIds = collectSubtreeCollectionIds(collectionId, currentCollections)
+        val targetParentId = target?.parentId
+        val hasValidParent = targetParentId != null &&
+            targetParentId !in subtreeIds &&
+            currentCollections.any { it.id == targetParentId }
+        viewModelScope.launch {
+            runCatching {
+                bookRepository.deleteCollectionWithContents(collectionId)
+            }.onSuccess { result ->
+                if (activeCollectionIdFlow.value in subtreeIds) {
+                    activeCollectionIdFlow.value = if (hasValidParent) targetParentId else null
+                }
+                if (selectionStateFlow.value.first) {
+                    val deletedBookIds = state.collectionAllBookIds[collectionId].orEmpty()
+                    if (deletedBookIds.isNotEmpty()) {
+                        val remaining = selectionStateFlow.value.second - deletedBookIds
+                        selectionStateFlow.value = selectionStateFlow.value.first to remaining
+                    }
+                }
+                val subCount = (result.deletedCollectionCount - 1).coerceAtLeast(0)
+                val msg = when {
+                    subCount > 0 && result.deletedBookCount > 0 ->
+                        "已删除书集「$targetName」（含 $subCount 个子书集、${result.deletedBookCount} 本书籍）"
+                    result.deletedBookCount > 0 ->
+                        "已删除书集「$targetName」及其中 ${result.deletedBookCount} 本书籍"
+                    subCount > 0 ->
+                        "已删除书集「$targetName」及 $subCount 个子书集"
+                    else ->
+                        "已删除书集「$targetName」"
+                }
+                _events.tryEmit(msg)
+            }.onFailure { error ->
+                _events.tryEmit("删除书集失败：${error.message ?: "未知错误"}")
+            }
+        }
+    }
+
     fun moveBookToCollection(bookId: String, collectionId: String?) {
+        val state = uiState.value
+        val targetName = collectionId?.let { cid ->
+            state.collectionDisplayNames[cid]
+                ?: state.collections.firstOrNull { it.id == cid }?.name
+        }
         viewModelScope.launch {
             runCatching {
                 bookRepository.moveBookToCollection(bookId, collectionId)
             }.onSuccess {
-                val msg = if (collectionId == null) {
-                    "已移出书集，放回主书架"
-                } else {
-                    "已移入书集"
+                val msg = when {
+                    collectionId == null -> "已移出书集，放回主书架"
+                    targetName != null -> "已移入「$targetName」"
+                    else -> "已移入书集"
                 }
                 _events.tryEmit(msg)
             }.onFailure { error ->

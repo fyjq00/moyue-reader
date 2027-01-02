@@ -13,6 +13,9 @@ interface BookDao {
     @Query("SELECT * FROM books ORDER BY CASE WHEN lastReadTime > 0 THEN lastReadTime ELSE addedTime END DESC")
     fun observeAll(): Flow<List<BookEntity>>
 
+    @Query("SELECT * FROM books")
+    suspend fun getAll(): List<BookEntity>
+
     @Query("SELECT * FROM books WHERE id = :bookId")
     fun observeById(bookId: String): Flow<BookEntity?>
 

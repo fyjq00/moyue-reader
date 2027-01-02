@@ -1,6 +1,8 @@
 package com.moyue.reader.ui.bookshelf
 
 import android.content.SharedPreferences
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import com.moyue.reader.core.chinese.OpenCcChineseConverter
 import com.moyue.reader.data.local.ReaderPreferencesStore
 import com.moyue.reader.data.local.toDomain
@@ -10,7 +12,9 @@ import com.moyue.reader.domain.model.BookCollection
 import com.moyue.reader.domain.model.BookFormat
 import com.moyue.reader.domain.model.BookshelfLayoutMode
 import com.moyue.reader.domain.model.ReaderSettings
+import com.moyue.reader.domain.model.collectSubtreeCollectionIds
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -361,6 +365,121 @@ class BookshelfCollectionTest {
         assertEquals(setOf("c-folder"), state.currentScopeBookIds)
         assertEquals(setOf("c-folder"), state.collectionAllBookIds["col-root"])
         assertEquals(1, state.collectionComicFolderCounts["col-root"])
+    }
+
+    @Test
+    fun `collectSubtreeCollectionIds collects nested descendants and handles cycles safely`() {
+        val root = BookCollection(id = "root", name = "总集", parentId = null)
+        val childA = BookCollection(id = "child-a", name = "分卷A", parentId = "root")
+        val childB = BookCollection(id = "child-b", name = "分卷B", parentId = "root")
+        val grandChild = BookCollection(id = "grand", name = "番外", parentId = "child-a")
+        val sibling = BookCollection(id = "sibling", name = "其他书集", parentId = null)
+        val all = listOf(root, childA, childB, grandChild, sibling)
+
+        assertEquals(setOf("root", "child-a", "child-b", "grand"), collectSubtreeCollectionIds("root", all))
+        assertEquals(setOf("child-a", "grand"), collectSubtreeCollectionIds("child-a", all))
+        assertEquals(setOf("sibling"), collectSubtreeCollectionIds("sibling", all))
+        assertTrue(collectSubtreeCollectionIds("non-existent", all).isEmpty())
+
+        // Cyclic collections must terminate without infinite loop
+        val cycA = BookCollection(id = "cyc-a", name = "A", parentId = "cyc-b")
+        val cycB = BookCollection(id = "cyc-b", name = "B", parentId = "cyc-a")
+        assertEquals(setOf("cyc-a", "cyc-b"), collectSubtreeCollectionIds("cyc-a", listOf(cycA, cycB)))
+    }
+
+    @Test
+    fun `drag target resolver validates book and collection drop rules and prevents cycles`() {
+        val rootCol = BookCollection(id = "col-root", name = "总集", parentId = null)
+        val subCol = BookCollection(id = "col-sub", name = "子集", parentId = "col-root")
+        val otherCol = BookCollection(id = "col-other", name = "其他集", parentId = null)
+        val descendants = mapOf(
+            "col-root" to setOf("col-sub"),
+            "col-sub" to emptySet(),
+            "col-other" to emptySet(),
+        )
+
+        val ungroupedBook = DraggedShelfItem.BookItem(
+            BookshelfBookItem(
+                book = sampleBook(id = "b1", title = "散落书", collectionId = null),
+                displayTitle = "散落书",
+                displayAuthor = "佚名",
+                effectiveSimplified = false,
+            ),
+        )
+        val groupedBook = DraggedShelfItem.BookItem(
+            BookshelfBookItem(
+                book = sampleBook(id = "b2", title = "集内书", collectionId = "col-sub"),
+                displayTitle = "集内书",
+                displayAuthor = "佚名",
+                effectiveSimplified = false,
+            ),
+        )
+        val rootFolder = DraggedShelfItem.CollectionItem(
+            BookshelfEntry.CollectionFolder(
+                collection = rootCol,
+                displayName = "总集",
+                books = emptyList(),
+                latestActivityTime = 100L,
+            ),
+        )
+        val subFolder = DraggedShelfItem.CollectionItem(
+            BookshelfEntry.CollectionFolder(
+                collection = subCol,
+                displayName = "子集",
+                books = emptyList(),
+                latestActivityTime = 100L,
+            ),
+        )
+
+        // Book drop rules
+        assertFalse(BookshelfDragTargetResolver.canDropInto(ungroupedBook, null, descendants))
+        assertTrue(BookshelfDragTargetResolver.canDropInto(ungroupedBook, "col-root", descendants))
+        assertTrue(BookshelfDragTargetResolver.canDropInto(groupedBook, null, descendants))
+        assertTrue(BookshelfDragTargetResolver.canDropInto(groupedBook, "col-root", descendants))
+        assertFalse(BookshelfDragTargetResolver.canDropInto(groupedBook, "col-sub", descendants))
+
+        // Collection drop rules (self, current parent, and descendants are rejected)
+        assertFalse(BookshelfDragTargetResolver.canDropInto(rootFolder, "col-root", descendants))
+        assertFalse(BookshelfDragTargetResolver.canDropInto(rootFolder, "col-sub", descendants))
+        assertFalse(BookshelfDragTargetResolver.canDropInto(rootFolder, null, descendants))
+        assertTrue(BookshelfDragTargetResolver.canDropInto(rootFolder, "col-other", descendants))
+
+        assertTrue(BookshelfDragTargetResolver.canDropInto(subFolder, null, descendants))
+        assertFalse(BookshelfDragTargetResolver.canDropInto(subFolder, "col-root", descendants))
+        assertTrue(BookshelfDragTargetResolver.canDropInto(subFolder, "col-other", descendants))
+
+        // Hit-testing with BookshelfDragState
+        val dragState = BookshelfDragState()
+        dragState.registerDropTarget(
+            CollectionDropTarget(
+                key = "folder_col-root",
+                targetCollectionId = "col-root",
+                label = "总集",
+                boundsInRoot = Rect(0f, 0f, 100f, 100f),
+            ),
+        )
+        dragState.registerDropTarget(
+            CollectionDropTarget(
+                key = "folder_col-other",
+                targetCollectionId = "col-other",
+                label = "其他集",
+                boundsInRoot = Rect(120f, 0f, 220f, 100f),
+            ),
+        )
+
+        dragState.startDrag(rootFolder, Offset(50f, 50f), descendants)
+        // Hovering over self yields null
+        assertNull(dragState.hoveredTarget)
+        // Moving into sibling target yields true and sets hoveredTarget
+        assertTrue(dragState.updateDrag(Offset(150f, 50f), descendants))
+        assertEquals("col-other", dragState.hoveredTarget?.targetCollectionId)
+        // Staying in same target returns false (no redundant haptic)
+        assertFalse(dragState.updateDrag(Offset(160f, 55f), descendants))
+        // Dropping returns dragged item & target and resets state
+        val result = dragState.endDrag()
+        assertEquals("col-other", result?.second?.targetCollectionId)
+        assertFalse(dragState.isDragging)
+        assertNull(dragState.hoveredTarget)
     }
 
     private class InMemorySharedPreferences : SharedPreferences {
