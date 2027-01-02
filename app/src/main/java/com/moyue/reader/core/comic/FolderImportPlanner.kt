@@ -10,6 +10,8 @@ data class ScannedDirectory(
     val name: String,
     val files: List<ScannedFile> = emptyList(),
     val subdirectories: List<ScannedDirectory> = emptyList(),
+    val docId: String? = null,
+    val parentDocId: String? = null,
 )
 
 sealed interface ImportPlanNode {
@@ -21,6 +23,8 @@ sealed interface ImportPlanNode {
     data class ImageComicNode(
         val title: String,
         val images: List<ScannedFile>,
+        val folderDocId: String? = null,
+        val parentFolderDocId: String? = null,
     ) : ImportPlanNode
 
     data class FileBookNode(
@@ -127,6 +131,8 @@ object FolderImportPlanner {
             return ImportPlanNode.ImageComicNode(
                 title = cleanName,
                 images = directImages,
+                folderDocId = dir.docId,
+                parentFolderDocId = if (isRoot) null else dir.parentDocId,
             )
         }
 
@@ -137,10 +143,14 @@ object FolderImportPlanner {
 
         val children = buildList {
             if (directImages.isNotEmpty()) {
+                // Direct images inside a mixed parent folder: keep inside this folder (parentFolderDocId = null
+                // so packing creates <name>.cbz inside this folder without deleting sibling subfolders)
                 add(
                     ImportPlanNode.ImageComicNode(
                         title = cleanName,
                         images = directImages,
+                        folderDocId = dir.docId,
+                        parentFolderDocId = null,
                     ),
                 )
             }

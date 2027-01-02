@@ -8,11 +8,15 @@ import com.moyue.reader.core.chinese.ChineseConverter
 import com.moyue.reader.core.comic.NaturalOrderComparator
 import com.moyue.reader.data.SampleBooksImporter
 import com.moyue.reader.data.local.ReaderPreferencesStore
+import com.moyue.reader.domain.model.BatchExportResult
 import com.moyue.reader.domain.model.BatchImportResult
+import com.moyue.reader.domain.model.BatchPackCbzResult
 import com.moyue.reader.domain.model.Book
 import com.moyue.reader.domain.model.BookCollection
+import com.moyue.reader.domain.model.BookFormat
 import com.moyue.reader.domain.model.BookshelfLayoutMode
 import com.moyue.reader.domain.model.BookshelfTab
+import com.moyue.reader.domain.model.PreparedSharePayload
 import com.moyue.reader.domain.model.ReaderSettings
 import com.moyue.reader.domain.repository.BookRepository
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +73,7 @@ sealed interface BookshelfEntry {
         val previewBooks: List<BookshelfBookItem> = books.take(4),
         val subCollectionCount: Int = 0,
         val totalBookCount: Int = books.size,
+        val comicFolderBookCount: Int = books.count { it.book.format == BookFormat.COMIC_FOLDER },
     ) : BookshelfEntry {
         override val key: String get() = "collection_${collection.id}"
     }
@@ -97,6 +102,8 @@ data class BookshelfUiState(
     val collectionDisplayNames: Map<String, String> = emptyMap(),
     val collectionPathLabels: Map<String, String> = emptyMap(),
     val collectionBookCounts: Map<String, Int> = emptyMap(),
+    val collectionAllBookIds: Map<String, Set<String>> = emptyMap(),
+    val collectionComicFolderCounts: Map<String, Int> = emptyMap(),
     val collectionDescendantIds: Map<String, Set<String>> = emptyMap(),
     val totalBookCount: Int = 0,
     val novelCount: Int = 0,
@@ -105,6 +112,10 @@ data class BookshelfUiState(
     val layoutMode: BookshelfLayoutMode = BookshelfLayoutMode.GRID,
     val searchQuery: String = "",
     val isSearchActive: Boolean = false,
+    val isSelectionMode: Boolean = false,
+    val selectedBookIds: Set<String> = emptySet(),
+    val selectedComicFolderCount: Int = 0,
+    val currentScopeBookIds: Set<String> = emptySet(),
     val isImporting: Boolean = false,
     val importingMessage: String = "正在导入书籍…",
     val importProgress: ImportProgressState = ImportProgressState(),
@@ -124,9 +135,13 @@ class BookshelfViewModel(
     private val isSearchActiveFlow = MutableStateFlow(false)
     private val activeCollectionIdFlow = MutableStateFlow<String?>(null)
     private val importProgressFlow = MutableStateFlow(ImportProgressState())
+    private val selectionStateFlow = MutableStateFlow<Pair<Boolean, Set<String>>>(false to emptySet())
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val events: SharedFlow<String> = _events.asSharedFlow()
+
+    private val _shareEvents = MutableSharedFlow<PreparedSharePayload>(extraBufferCapacity = 4)
+    val shareEvents: SharedFlow<PreparedSharePayload> = _shareEvents.asSharedFlow()
 
     val uiState: StateFlow<BookshelfUiState> = combine(
         bookRepository.observeBooks(),
@@ -138,6 +153,7 @@ class BookshelfViewModel(
         isSearchActiveFlow,
         activeCollectionIdFlow,
         importProgressFlow,
+        selectionStateFlow,
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val allBooks = values[0] as List<Book>
@@ -150,6 +166,8 @@ class BookshelfViewModel(
         val isSearchActive = values[6] as Boolean
         val activeCollectionId = values[7] as String?
         val importProgress = values[8] as ImportProgressState
+        @Suppress("UNCHECKED_CAST")
+        val selectionPair = values[9] as Pair<Boolean, Set<String>>
 
         buildBookshelfUiState(
             allBooks = allBooks,
@@ -164,6 +182,8 @@ class BookshelfViewModel(
             chineseConverter = chineseConverter,
             activeTab = activeTab,
             importProgress = importProgress,
+            isSelectionMode = selectionPair.first,
+            selectedBookIds = selectionPair.second,
         )
     }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
@@ -180,12 +200,15 @@ class BookshelfViewModel(
         activeCollectionIdFlow.value = null
         isSearchActiveFlow.value = false
         searchQueryFlow.value = ""
+        exitSelectionMode()
     }
 
     fun toggleSearchActive(active: Boolean) {
         isSearchActiveFlow.value = active
         if (!active) {
             searchQueryFlow.value = ""
+        } else {
+            exitSelectionMode()
         }
     }
 
@@ -214,6 +237,52 @@ class BookshelfViewModel(
         }
         preferencesStore.setBookshelfLayoutMode(next)
     }
+
+    fun setPackComicFolderToCbz(enabled: Boolean) {
+        preferencesStore.setPackComicFolderToCbz(enabled)
+    }
+
+    // ---- Multi-select mode ----
+
+    fun enterSelectionMode(initialBookId: String? = null) {
+        val initial = if (initialBookId != null) setOf(initialBookId) else emptySet()
+        selectionStateFlow.value = true to initial
+    }
+
+    fun exitSelectionMode() {
+        if (selectionStateFlow.value.first || selectionStateFlow.value.second.isNotEmpty()) {
+            selectionStateFlow.value = false to emptySet()
+        }
+    }
+
+    fun toggleBookSelection(bookId: String) {
+        val (active, current) = selectionStateFlow.value
+        val next = if (bookId in current) current - bookId else current + bookId
+        selectionStateFlow.value = (active || next.isNotEmpty()) to next
+    }
+
+    fun toggleCollectionSelection(collectionId: String) {
+        val colBookIds = uiState.value.collectionAllBookIds[collectionId].orEmpty()
+        if (colBookIds.isEmpty()) {
+            _events.tryEmit("该书集暂无可选择的书籍")
+            return
+        }
+        val (_, current) = selectionStateFlow.value
+        val allSelected = colBookIds.all { it in current }
+        val next = if (allSelected) current - colBookIds else current + colBookIds
+        selectionStateFlow.value = true to next
+    }
+
+    fun toggleSelectAllInCurrentScope() {
+        val scopeIds = uiState.value.currentScopeBookIds
+        if (scopeIds.isEmpty()) return
+        val (_, current) = selectionStateFlow.value
+        val allSelected = scopeIds.all { it in current }
+        val next = if (allSelected) current - scopeIds else current + scopeIds
+        selectionStateFlow.value = true to next
+    }
+
+    // ---- Collection navigation & management ----
 
     fun openCollection(collectionId: String) {
         activeCollectionIdFlow.value = collectionId
@@ -346,6 +415,26 @@ class BookshelfViewModel(
         }
     }
 
+    fun moveSelectedBooksToCollection(bookIds: List<String>, collectionId: String?) {
+        val distinctIds = bookIds.distinct()
+        if (distinctIds.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                bookRepository.moveBooksToCollection(distinctIds, collectionId)
+            }.onSuccess {
+                exitSelectionMode()
+                val msg = if (collectionId == null) {
+                    "已将 ${distinctIds.size} 本书移回主书架"
+                } else {
+                    "已将 ${distinctIds.size} 本书移入书集"
+                }
+                _events.tryEmit(msg)
+            }.onFailure { error ->
+                _events.tryEmit("批量移动失败：${error.message ?: "未知错误"}")
+            }
+        }
+    }
+
     fun addBooksToActiveCollection(bookIds: List<String>) {
         val targetCollectionId = activeCollectionIdFlow.value ?: return
         addBooksToCollection(targetCollectionId, bookIds)
@@ -364,6 +453,8 @@ class BookshelfViewModel(
             }
         }
     }
+
+    // ---- Import / Pack CBZ / Export / Share / Batch Delete ----
 
     fun importBookUri(uri: Uri, targetCollectionId: String? = activeCollectionIdFlow.value) {
         importBookUris(listOf(uri), targetCollectionId)
@@ -415,6 +506,7 @@ class BookshelfViewModel(
     fun importComicFolderUri(
         treeUri: Uri,
         targetParentCollectionId: String? = activeCollectionIdFlow.value,
+        packToCbz: Boolean = preferencesStore.currentSettings.packComicFolderToCbz,
     ) {
         if (importProgressFlow.value.isImporting) return
         val parentForComic = if (activeTabFlow.value == BookshelfTab.COMIC) {
@@ -425,7 +517,7 @@ class BookshelfViewModel(
         viewModelScope.launch {
             importProgressFlow.value = ImportProgressState(
                 isImporting = true,
-                title = "正在导入本地漫画文件夹…",
+                title = if (packToCbz) "正在扫描并打包为 CBZ…" else "正在导入本地漫画文件夹…",
                 detail = "正在扫描文件夹结构…",
                 completedCount = 0,
                 totalCount = 0,
@@ -434,10 +526,15 @@ class BookshelfViewModel(
                 bookRepository.importComicFolderBatch(
                     treeUri = treeUri,
                     targetParentCollectionId = parentForComic,
+                    packToCbz = packToCbz,
                     onProgress = { progress ->
                         importProgressFlow.value = ImportProgressState(
                             isImporting = true,
-                            title = if (progress.totalCount > 1) "正在批量导入漫画…" else "正在导入漫画文件夹…",
+                            title = when {
+                                packToCbz -> "正在打包散图文件夹为 CBZ…"
+                                progress.totalCount > 1 -> "正在批量导入漫画…"
+                                else -> "正在导入漫画文件夹…"
+                            },
                             detail = progress.currentLabel,
                             completedCount = progress.completedCount,
                             totalCount = progress.totalCount,
@@ -493,6 +590,140 @@ class BookshelfViewModel(
                 _events.tryEmit("导入文件夹失败：${error.message ?: "无法读取所选目录"}")
             }
             importProgressFlow.value = ImportProgressState()
+        }
+    }
+
+    fun packComicFoldersToCbz(bookIds: List<String>) {
+        val distinctIds = bookIds.distinct()
+        if (distinctIds.isEmpty() || importProgressFlow.value.isImporting) return
+        viewModelScope.launch {
+            importProgressFlow.value = ImportProgressState(
+                isImporting = true,
+                title = "正在将散图文件夹打包为 CBZ…",
+                detail = "",
+                completedCount = 0,
+                totalCount = distinctIds.size,
+            )
+            runCatching {
+                bookRepository.packComicFoldersToCbz(
+                    bookIds = distinctIds,
+                    onProgress = { progress ->
+                        importProgressFlow.value = ImportProgressState(
+                            isImporting = true,
+                            title = "正在打包为 CBZ…",
+                            detail = progress.currentLabel,
+                            completedCount = progress.completedCount,
+                            totalCount = progress.totalCount,
+                        )
+                    },
+                )
+            }.onSuccess { result ->
+                exitSelectionMode()
+                _events.tryEmit(formatPackCbzResultMessage(result))
+            }.onFailure { error ->
+                _events.tryEmit("打包 CBZ 失败：${error.message ?: "未知错误"}")
+            }
+            importProgressFlow.value = ImportProgressState()
+        }
+    }
+
+    fun packCollectionComicFoldersToCbz(collectionId: String) {
+        val bookIds = uiState.value.collectionAllBookIds[collectionId].orEmpty().toList()
+        if (bookIds.isEmpty()) {
+            _events.tryEmit("该书集内暂无可打包的散图文件夹")
+            return
+        }
+        packComicFoldersToCbz(bookIds)
+    }
+
+    fun exportBooksToFolder(bookIds: List<String>, destTreeUri: Uri) {
+        val distinctIds = bookIds.distinct()
+        if (distinctIds.isEmpty() || importProgressFlow.value.isImporting) return
+        viewModelScope.launch {
+            importProgressFlow.value = ImportProgressState(
+                isImporting = true,
+                title = if (distinctIds.size > 1) "正在批量导出书籍…" else "正在导出书籍…",
+                detail = "",
+                completedCount = 0,
+                totalCount = distinctIds.size,
+            )
+            runCatching {
+                bookRepository.exportBooksToTree(
+                    bookIds = distinctIds,
+                    destTreeUri = destTreeUri,
+                    onProgress = { progress ->
+                        importProgressFlow.value = ImportProgressState(
+                            isImporting = true,
+                            title = if (distinctIds.size > 1) "正在批量导出书籍…" else "正在导出书籍…",
+                            detail = progress.currentLabel,
+                            completedCount = progress.completedCount,
+                            totalCount = progress.totalCount,
+                        )
+                    },
+                )
+            }.onSuccess { result ->
+                exitSelectionMode()
+                _events.tryEmit(formatExportResultMessage(result))
+            }.onFailure { error ->
+                _events.tryEmit("导出失败：${error.message ?: "无法写入目标文件夹"}")
+            }
+            importProgressFlow.value = ImportProgressState()
+        }
+    }
+
+    fun shareBooks(bookIds: List<String>) {
+        val distinctIds = bookIds.distinct()
+        if (distinctIds.isEmpty() || importProgressFlow.value.isImporting) return
+        viewModelScope.launch {
+            importProgressFlow.value = ImportProgressState(
+                isImporting = true,
+                title = "正在准备分享文件…",
+                detail = "",
+                completedCount = 0,
+                totalCount = distinctIds.size,
+            )
+            runCatching {
+                bookRepository.prepareBooksForShare(
+                    bookIds = distinctIds,
+                    onProgress = { progress ->
+                        importProgressFlow.value = ImportProgressState(
+                            isImporting = true,
+                            title = "正在准备分享文件…",
+                            detail = progress.currentLabel,
+                            completedCount = progress.completedCount,
+                            totalCount = progress.totalCount,
+                        )
+                    },
+                )
+            }.onSuccess { payload ->
+                if (payload.uris.isEmpty()) {
+                    _events.tryEmit("无法准备分享文件，请确认原文件仍可访问")
+                } else {
+                    exitSelectionMode()
+                    if (payload.failedCount > 0) {
+                        _events.tryEmit("已准备 ${payload.uris.size} 个文件分享（${payload.failedCount} 个失败）")
+                    }
+                    _shareEvents.tryEmit(payload)
+                }
+            }.onFailure { error ->
+                _events.tryEmit("分享准备失败：${error.message ?: "未知错误"}")
+            }
+            importProgressFlow.value = ImportProgressState()
+        }
+    }
+
+    fun deleteSelectedBooks(bookIds: List<String>) {
+        val distinctIds = bookIds.distinct()
+        if (distinctIds.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                bookRepository.deleteBooks(distinctIds)
+            }.onSuccess { deleted ->
+                exitSelectionMode()
+                _events.tryEmit("已删除 $deleted 本书籍")
+            }.onFailure { error ->
+                _events.tryEmit("批量删除失败：${error.message ?: "未知错误"}")
+            }
         }
     }
 
@@ -630,10 +861,13 @@ class BookshelfViewModel(
         }
         if (result.importedCount == 1 && result.createdCollectionCount == 0 && result.failedCount == 0) {
             val book = result.importedBooks.first()
-            return if (isComic) {
-                "已导入图集《${book.title}》（共 ${book.totalChapters} 页）"
-            } else {
-                "已导入《${book.title}》（共 ${book.totalChapters} 章）"
+            return when {
+                isComic && result.packedCbzCount > 0 ->
+                    "已打包为 CBZ 并导入《${book.title}》（共 ${book.totalChapters} 页）"
+                isComic ->
+                    "已导入图集《${book.title}》（共 ${book.totalChapters} 页）"
+                else ->
+                    "已导入《${book.title}》（共 ${book.totalChapters} 章）"
             }
         }
         val parts = mutableListOf<String>()
@@ -641,15 +875,50 @@ class BookshelfViewModel(
             parts.add("新建 ${result.createdCollectionCount} 个书集")
         }
         parts.add("导入 ${result.importedCount} $unit")
+        if (result.packedCbzCount > 0) {
+            parts.add("打包 ${result.packedCbzCount} 个 CBZ")
+        }
         if (result.failedCount > 0) {
             parts.add("${result.failedCount} 项失败")
         }
         return "批量导入完成：${parts.joinToString("，")}"
     }
 
+    private fun formatPackCbzResultMessage(result: BatchPackCbzResult): String {
+        if (result.packedCount == 0) {
+            val err = result.failedItems.firstOrNull()?.second ?: "所选项目中没有散图文件夹漫画"
+            return "打包 CBZ 未执行：$err"
+        }
+        val parts = mutableListOf<String>()
+        parts.add("已将 ${result.packedCount} 部散图漫画打包为 CBZ")
+        when {
+            result.replacedOriginalCount > 0 && result.localFallbackCount == 0 ->
+                parts.add("原文件夹已同步替换")
+            result.replacedOriginalCount > 0 && result.localFallbackCount > 0 ->
+                parts.add("${result.replacedOriginalCount} 部已替换原文件，${result.localFallbackCount} 部因目录无写入权限已转存应用内")
+            result.localFallbackCount > 0 ->
+                parts.add("原目录无写入权限，已转存至应用内 CBZ")
+        }
+        if (result.failedCount > 0) {
+            parts.add("${result.failedCount} 部失败")
+        }
+        return parts.joinToString("，")
+    }
+
+    private fun formatExportResultMessage(result: BatchExportResult): String {
+        if (result.exportedCount == 0) {
+            val err = result.failedItems.firstOrNull()?.second ?: "未能导出所选书籍"
+            return "导出失败：$err"
+        }
+        val base = "导出完成：成功导出 ${result.exportedCount} 本书籍"
+        return if (result.failedCount > 0) "$base，${result.failedCount} 本失败" else base
+    }
+
     companion object {
         private data class CollectionAggregate(
             val totalBookCount: Int,
+            val comicFolderBookCount: Int,
+            val allBookIds: Set<String>,
             val previewBooks: List<BookshelfBookItem>,
             val latestActivityTime: Long,
             val latestAddedTime: Long,
@@ -672,6 +941,8 @@ class BookshelfViewModel(
                 isImporting = isImporting,
                 title = importingMessage.ifEmpty { "正在导入书籍…" },
             ),
+            isSelectionMode: Boolean = false,
+            selectedBookIds: Set<String> = emptySet(),
         ): BookshelfUiState {
             val novelCount = allBooks.count { !it.isComic }
             val comicCount = allBooks.size - novelCount
@@ -679,6 +950,7 @@ class BookshelfViewModel(
             val tabBooks = allBooks.filter { book ->
                 if (activeTab == BookshelfTab.COMIC) book.isComic else !book.isComic
             }
+            val tabBookIds = tabBooks.mapTo(HashSet()) { it.id }
             val tabCollections = collections.filter { col ->
                 col.shelfType == activeTab.name
             }
@@ -760,7 +1032,6 @@ class BookshelfViewModel(
                 col.id to displayName
             }
 
-            // Compute full path labels (e.g., "日漫合集 / 海贼王")
             val collectionPathLabels = HashMap<String, String>(tabCollections.size)
             for (col in tabCollections) {
                 val parts = ArrayList<String>()
@@ -774,7 +1045,6 @@ class BookshelfViewModel(
                 collectionPathLabels[col.id] = parts.joinToString(" / ")
             }
 
-            // Recursively aggregate counts, preview covers, activity timestamps, and descendants
             val aggregates = HashMap<String, CollectionAggregate>(tabCollections.size)
             fun computeAggregate(colId: String): CollectionAggregate {
                 aggregates[colId]?.let { return it }
@@ -783,6 +1053,10 @@ class BookshelfViewModel(
                 val directChildren = childrenByParent[colId].orEmpty()
 
                 var totalCount = directBooks.size
+                var comicFolderCount = directBooks.count { it.book.format == BookFormat.COMIC_FOLDER }
+                val allIds = LinkedHashSet<String>(directBooks.size)
+                directBooks.forEach { allIds.add(it.book.id) }
+
                 val previews = ArrayList<BookshelfBookItem>(4)
                 for (b in directBooks) {
                     if (previews.size < 4) previews.add(b) else break
@@ -803,6 +1077,8 @@ class BookshelfViewModel(
                     val childAgg = computeAggregate(child.id)
                     descendants.addAll(childAgg.descendantIds)
                     totalCount += childAgg.totalBookCount
+                    comicFolderCount += childAgg.comicFolderBookCount
+                    allIds.addAll(childAgg.allBookIds)
                     if (previews.size < 4) {
                         for (b in childAgg.previewBooks) {
                             if (previews.size < 4) previews.add(b) else break
@@ -814,6 +1090,8 @@ class BookshelfViewModel(
 
                 return CollectionAggregate(
                     totalBookCount = totalCount,
+                    comicFolderBookCount = comicFolderCount,
+                    allBookIds = allIds,
                     previewBooks = previews,
                     latestActivityTime = latestActivity,
                     latestAddedTime = latestAdded,
@@ -827,6 +1105,12 @@ class BookshelfViewModel(
 
             val collectionBookCounts = tabCollections.associate { col ->
                 col.id to (aggregates[col.id]?.totalBookCount ?: 0)
+            }
+            val collectionAllBookIds = tabCollections.associate { col ->
+                col.id to (aggregates[col.id]?.allBookIds ?: emptySet())
+            }
+            val collectionComicFolderCounts = tabCollections.associate { col ->
+                col.id to (aggregates[col.id]?.comicFolderBookCount ?: 0)
             }
             val collectionDescendantIds = tabCollections.associate { col ->
                 col.id to (aggregates[col.id]?.descendantIds ?: emptySet())
@@ -844,6 +1128,7 @@ class BookshelfViewModel(
                     previewBooks = agg.previewBooks,
                     subCollectionCount = directSubCount,
                     totalBookCount = agg.totalBookCount,
+                    comicFolderBookCount = agg.comicFolderBookCount,
                 )
             }
 
@@ -866,7 +1151,6 @@ class BookshelfViewModel(
                         }
                     }
                     BookshelfSortMode.NAME -> entries.sortedWith { a, b ->
-                        // Collections first, then single books; naturally ordered within each group
                         val groupA = if (a is BookshelfEntry.CollectionFolder) 0 else 1
                         val groupB = if (b is BookshelfEntry.CollectionFolder) 0 else 1
                         if (groupA != groupB) {
@@ -886,13 +1170,11 @@ class BookshelfViewModel(
                 }
             }
 
-            // Root-level shelf entries (root collections + ungrouped books)
             val rootCollections = childrenByParent[null].orEmpty()
             val shelfEntries = sortEntries(
                 rootCollections.map(::toFolderEntry) + ungroupedBooks.map { BookshelfEntry.SingleBook(it) },
             )
 
-            // Build DFS-ordered hierarchy options for MoveToCollection / MoveCollection dialogs
             val hierarchyOptions = ArrayList<CollectionHierarchyOption>(tabCollections.size)
             fun appendHierarchy(parentId: String?, depth: Int) {
                 val kids = childrenByParent[parentId].orEmpty().sortedWith(
@@ -966,6 +1248,20 @@ class BookshelfViewModel(
                 aggregates[it.id]?.totalBookCount ?: 0
             } ?: 0
 
+            val validSelectedBookIds = if (isSelectionMode) {
+                selectedBookIds.filterTo(LinkedHashSet()) { it in tabBookIds }
+            } else {
+                emptySet()
+            }
+            val selectedComicFolderCount = tabBooks.count {
+                it.id in validSelectedBookIds && it.format == BookFormat.COMIC_FOLDER
+            }
+            val currentScopeBookIds = if (activeCollection != null) {
+                collectionAllBookIds[activeCollection.id].orEmpty()
+            } else {
+                tabBookIds
+            }
+
             return BookshelfUiState(
                 activeTab = activeTab,
                 shelfEntries = shelfEntries,
@@ -983,6 +1279,8 @@ class BookshelfViewModel(
                 collectionDisplayNames = collectionDisplayNames,
                 collectionPathLabels = collectionPathLabels,
                 collectionBookCounts = collectionBookCounts,
+                collectionAllBookIds = collectionAllBookIds,
+                collectionComicFolderCounts = collectionComicFolderCounts,
                 collectionDescendantIds = collectionDescendantIds,
                 totalBookCount = tabBooks.size,
                 novelCount = novelCount,
@@ -991,6 +1289,10 @@ class BookshelfViewModel(
                 layoutMode = settings.bookshelfLayoutMode,
                 searchQuery = query,
                 isSearchActive = isSearchActive,
+                isSelectionMode = isSelectionMode,
+                selectedBookIds = validSelectedBookIds,
+                selectedComicFolderCount = selectedComicFolderCount,
+                currentScopeBookIds = currentScopeBookIds,
                 isImporting = isImporting,
                 importingMessage = importingMessage.ifEmpty { "正在导入书籍…" },
                 importProgress = importProgress,

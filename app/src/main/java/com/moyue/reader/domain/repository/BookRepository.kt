@@ -1,12 +1,15 @@
 package com.moyue.reader.domain.repository
 
 import android.net.Uri
+import com.moyue.reader.domain.model.BatchExportResult
 import com.moyue.reader.domain.model.BatchImportProgress
 import com.moyue.reader.domain.model.BatchImportResult
+import com.moyue.reader.domain.model.BatchPackCbzResult
 import com.moyue.reader.domain.model.Book
 import com.moyue.reader.domain.model.BookCollection
 import com.moyue.reader.domain.model.Bookmark
 import com.moyue.reader.domain.model.Chapter
+import com.moyue.reader.domain.model.PreparedSharePayload
 import com.moyue.reader.domain.model.SearchHistory
 import com.moyue.reader.domain.model.SearchQuery
 import com.moyue.reader.domain.model.SearchState
@@ -67,8 +70,27 @@ interface BookRepository {
     suspend fun importComicFolderBatch(
         treeUri: Uri,
         targetParentCollectionId: String? = null,
+        packToCbz: Boolean = false,
         onProgress: (BatchImportProgress) -> Unit = {},
     ): BatchImportResult
+
+    suspend fun packComicFoldersToCbz(
+        bookIds: List<String>,
+        onProgress: (BatchImportProgress) -> Unit = {},
+    ): BatchPackCbzResult
+
+    suspend fun exportBooksToTree(
+        bookIds: List<String>,
+        destTreeUri: Uri,
+        onProgress: (BatchImportProgress) -> Unit = {},
+    ): BatchExportResult
+
+    suspend fun prepareBooksForShare(
+        bookIds: List<String>,
+        onProgress: (BatchImportProgress) -> Unit = {},
+    ): PreparedSharePayload
+
+    suspend fun deleteBooks(bookIds: List<String>): Int
 
     suspend fun importNovelFolderBatch(
         treeUri: Uri,

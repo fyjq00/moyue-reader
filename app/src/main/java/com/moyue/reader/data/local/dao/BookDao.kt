@@ -61,6 +61,30 @@ interface BookDao {
         author: String,
     )
 
+    @Query(
+        """
+        UPDATE books
+        SET format = :format,
+            sourceFilePath = :sourceFilePath,
+            contentFilePath = :contentFilePath,
+            coverPath = :coverPath,
+            totalChapters = :totalChapters,
+            totalCharCount = :totalCharCount,
+            source_uri = :sourceUri
+        WHERE id = :bookId
+        """,
+    )
+    suspend fun updateBookSourceAndFormat(
+        bookId: String,
+        format: String,
+        sourceFilePath: String,
+        contentFilePath: String,
+        coverPath: String?,
+        totalChapters: Int,
+        totalCharCount: Long,
+        sourceUri: String?,
+    )
+
     @Query("UPDATE books SET collection_id = :collectionId WHERE id = :bookId")
     suspend fun updateCollectionId(bookId: String, collectionId: String?)
 

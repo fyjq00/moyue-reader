@@ -5,9 +5,12 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import androidx.room.withTransaction
+import com.moyue.reader.core.comic.CbzSourceEntry
 import com.moyue.reader.core.comic.ComicArchiveIndexer
+import com.moyue.reader.core.comic.ComicCbzPacker
 import com.moyue.reader.core.comic.ComicFormatDetector
 import com.moyue.reader.core.comic.ComicManifest
 import com.moyue.reader.core.comic.ComicManifestStore
@@ -24,14 +27,17 @@ import com.moyue.reader.data.local.entity.BookCollectionEntity
 import com.moyue.reader.data.local.entity.BookEntity
 import com.moyue.reader.data.local.toDomain
 import com.moyue.reader.data.local.toEntity
+import com.moyue.reader.domain.model.BatchExportResult
 import com.moyue.reader.domain.model.BatchImportProgress
 import com.moyue.reader.domain.model.BatchImportResult
+import com.moyue.reader.domain.model.BatchPackCbzResult
 import com.moyue.reader.domain.model.Book
 import com.moyue.reader.domain.model.BookCollection
 import com.moyue.reader.domain.model.BookFormat
 import com.moyue.reader.domain.model.BookshelfTab
 import com.moyue.reader.domain.model.Bookmark
 import com.moyue.reader.domain.model.Chapter
+import com.moyue.reader.domain.model.PreparedSharePayload
 import com.moyue.reader.domain.model.SearchHistory
 import com.moyue.reader.domain.model.SearchQuery
 import com.moyue.reader.domain.model.SearchState
@@ -486,14 +492,10 @@ class BookRepositoryImpl(
     override suspend fun importComicFolderBatch(
         treeUri: Uri,
         targetParentCollectionId: String?,
+        packToCbz: Boolean,
         onProgress: (BatchImportProgress) -> Unit,
     ): BatchImportResult = withContext(Dispatchers.IO) {
-        runCatching {
-            context.contentResolver.takePersistableUriPermission(
-                treeUri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION,
-            )
-        }
+        takePersistableReadWritePermission(treeUri)
 
         onProgress(BatchImportProgress(0, 0, "正在扫描文件夹结构…"))
         val scannedRoot = scanDocumentTree(treeUri, fallbackRootName = "本地漫画文件夹")
@@ -519,6 +521,7 @@ class BookRepositoryImpl(
             treeUri = treeUri,
             shelfType = BookshelfTab.COMIC.name,
             initialParentId = validParentId,
+            packToCbz = packToCbz,
             onProgress = onProgress,
         )
     }
@@ -528,12 +531,7 @@ class BookRepositoryImpl(
         targetParentCollectionId: String?,
         onProgress: (BatchImportProgress) -> Unit,
     ): BatchImportResult = withContext(Dispatchers.IO) {
-        runCatching {
-            context.contentResolver.takePersistableUriPermission(
-                treeUri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION,
-            )
-        }
+        takePersistableReadWritePermission(treeUri)
 
         onProgress(BatchImportProgress(0, 0, "正在扫描小说文件夹结构…"))
         val scannedRoot = scanDocumentTree(treeUri, fallbackRootName = "本地小说文件夹")
@@ -561,6 +559,7 @@ class BookRepositoryImpl(
             treeUri = treeUri,
             shelfType = BookshelfTab.NOVEL.name,
             initialParentId = validParentId,
+            packToCbz = false,
             onProgress = onProgress,
         )
     }
@@ -570,6 +569,7 @@ class BookRepositoryImpl(
         treeUri: Uri,
         shelfType: String,
         initialParentId: String?,
+        packToCbz: Boolean,
         onProgress: (BatchImportProgress) -> Unit,
     ): BatchImportResult {
         val totalBooks = FolderImportPlanner.countBooks(plan)
@@ -577,6 +577,7 @@ class BookRepositoryImpl(
         var completedBooks = 0
         var bookOrderIndex = 0
         var collectionOrderIndex = 0
+        var packedCbzCount = 0
 
         val importedBooks = ArrayList<Book>(totalBooks)
         val createdCollections = ArrayList<BookCollection>()
@@ -620,7 +621,7 @@ class BookRepositoryImpl(
                         BatchImportProgress(
                             completedCount = completedBooks,
                             totalCount = totalBooks,
-                            currentLabel = "《${node.title}》",
+                            currentLabel = if (packToCbz) "正在打包《${node.title}》为 CBZ…" else "《${node.title}》",
                         ),
                     )
                     val bookTime = baseTime - bookOrderIndex
@@ -628,21 +629,44 @@ class BookRepositoryImpl(
                     val bookId = UUID.randomUUID().toString()
                     val bookDir = File(context.filesDir, "books/$bookId")
                     val succeeded = runCatching {
-                        val indexed = ComicArchiveIndexer.indexImageFiles(
-                            context = context,
-                            title = node.title,
-                            images = node.images,
-                            outputDir = bookDir,
-                        )
-                        persistIndexedComic(
-                            bookId = bookId,
-                            bookDir = bookDir,
-                            indexed = indexed,
-                            sourceFilePath = "",
-                            sourceUri = treeUri.toString(),
-                            collectionId = parentCollectionId,
-                            addedTime = bookTime,
-                        )
+                        if (packToCbz) {
+                            val packed = packScannedImagesToCbzInPlace(
+                                treeUri = treeUri,
+                                title = node.title,
+                                images = node.images,
+                                folderDocId = node.folderDocId,
+                                parentFolderDocId = node.parentFolderDocId,
+                                outputDir = bookDir,
+                            )
+                            packedCbzCount++
+                            persistIndexedComic(
+                                bookId = bookId,
+                                bookDir = bookDir,
+                                indexed = packed.indexed,
+                                sourceFilePath = packed.localFilePath,
+                                sourceUri = packed.cbzUri?.toString(),
+                                collectionId = parentCollectionId,
+                                addedTime = bookTime,
+                            )
+                        } else {
+                            val indexed = ComicArchiveIndexer.indexImageFiles(
+                                context = context,
+                                title = node.title,
+                                images = node.images,
+                                outputDir = bookDir,
+                                folderDocId = node.folderDocId,
+                                parentFolderDocId = node.parentFolderDocId,
+                            )
+                            persistIndexedComic(
+                                bookId = bookId,
+                                bookDir = bookDir,
+                                indexed = indexed,
+                                sourceFilePath = "",
+                                sourceUri = treeUri.toString(),
+                                collectionId = parentCollectionId,
+                                addedTime = bookTime,
+                            )
+                        }
                     }.onSuccess { book ->
                         importedBooks.add(book)
                     }.onFailure { err ->
@@ -701,7 +725,493 @@ class BookRepositoryImpl(
             importedBooks = importedBooks,
             createdCollections = createdCollections,
             failedItems = failedItems,
+            packedCbzCount = packedCbzCount,
         )
+    }
+
+    override suspend fun packComicFoldersToCbz(
+        bookIds: List<String>,
+        onProgress: (BatchImportProgress) -> Unit,
+    ): BatchPackCbzResult = withContext(Dispatchers.IO) {
+        val targetBooks = bookIds.distinct()
+            .mapNotNull { database.bookDao().getById(it)?.toDomain() }
+            .filter { it.format == BookFormat.COMIC_FOLDER }
+
+        if (targetBooks.isEmpty()) {
+            return@withContext BatchPackCbzResult(0, 0, 0, emptyList())
+        }
+
+        var packedCount = 0
+        var replacedOriginalCount = 0
+        var localFallbackCount = 0
+        val failedItems = ArrayList<Pair<String, String>>()
+
+        targetBooks.forEachIndexed { index, book ->
+            onProgress(
+                BatchImportProgress(
+                    completedCount = index,
+                    totalCount = targetBooks.size,
+                    currentLabel = "正在打包《${book.title}》…",
+                ),
+            )
+            runCatching {
+                val manifestFile = File(book.contentFilePath)
+                if (!manifestFile.exists()) {
+                    throw IllegalStateException("找不到图集索引文件")
+                }
+                val manifest = ComicManifestStore.read(manifestFile)
+                if (manifest.pages.isEmpty()) {
+                    throw IllegalStateException("该图集不包含任何图片页面")
+                }
+
+                val scannedImages = manifest.pages.map { page ->
+                    ScannedFile(
+                        name = page.displayName.ifBlank { "page_${page.index + 1}.jpg" },
+                        uri = page.locator,
+                        sizeBytes = 0L,
+                    )
+                }
+
+                val bookDir = manifestFile.parentFile ?: File(context.filesDir, "books/${book.id}")
+                val treeUri = book.sourceUri?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                if (treeUri != null) {
+                    takePersistableReadWritePermission(treeUri)
+                }
+
+                var folderDocId = manifest.folderDocId
+                var parentFolderDocId = manifest.parentFolderDocId
+                if (folderDocId == null && treeUri != null) {
+                    val derived = runCatching {
+                        val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                        val firstPageDocId = DocumentsContract.getDocumentId(Uri.parse(manifest.pages.first().locator))
+                        ComicCbzPacker.deriveFolderDocIds(treeDocId, firstPageDocId)
+                    }.getOrNull()
+                    if (derived != null) {
+                        folderDocId = derived.first
+                        parentFolderDocId = derived.second
+                    }
+                }
+
+                val packed = if (treeUri != null) {
+                    packScannedImagesToCbzInPlace(
+                        treeUri = treeUri,
+                        title = book.title,
+                        images = scannedImages,
+                        folderDocId = folderDocId,
+                        parentFolderDocId = parentFolderDocId,
+                        outputDir = bookDir,
+                    )
+                } else {
+                    packScannedImagesToLocalCbz(
+                        title = book.title,
+                        images = scannedImages,
+                        outputDir = bookDir,
+                    )
+                }
+
+                // Preserve user's customized title and author in the new CBZ manifest
+                val preservedManifest = packed.indexed.manifest.copy(
+                    title = book.title,
+                    author = book.author,
+                )
+                val newManifestFile = File(bookDir, ComicManifest.MANIFEST_FILE_NAME)
+                ComicManifestStore.write(newManifestFile, preservedManifest)
+
+                // Clear stale decoded page cache for this comic
+                File(context.cacheDir, "comic_pages/${book.id}").deleteRecursively()
+
+                database.bookDao().updateBookSourceAndFormat(
+                    bookId = book.id,
+                    format = BookFormat.CBZ.name,
+                    sourceFilePath = packed.localFilePath,
+                    contentFilePath = newManifestFile.absolutePath,
+                    coverPath = packed.indexed.coverPath ?: book.coverPath,
+                    totalChapters = preservedManifest.pages.size,
+                    totalCharCount = packed.indexed.fileSizeBytes,
+                    sourceUri = packed.cbzUri?.toString(),
+                )
+                packed.replacedOriginal
+            }.onSuccess { replacedOriginal ->
+                packedCount++
+                if (replacedOriginal) replacedOriginalCount++ else localFallbackCount++
+            }.onFailure { err ->
+                failedItems.add(book.title to (err.message ?: "打包 CBZ 失败"))
+            }
+        }
+
+        onProgress(
+            BatchImportProgress(
+                completedCount = targetBooks.size,
+                totalCount = targetBooks.size,
+                currentLabel = "打包完成",
+            ),
+        )
+
+        BatchPackCbzResult(
+            packedCount = packedCount,
+            replacedOriginalCount = replacedOriginalCount,
+            localFallbackCount = localFallbackCount,
+            failedItems = failedItems,
+        )
+    }
+
+    override suspend fun exportBooksToTree(
+        bookIds: List<String>,
+        destTreeUri: Uri,
+        onProgress: (BatchImportProgress) -> Unit,
+    ): BatchExportResult = withContext(Dispatchers.IO) {
+        val books = bookIds.distinct().mapNotNull { database.bookDao().getById(it)?.toDomain() }
+        if (books.isEmpty()) {
+            return@withContext BatchExportResult(0, emptyList())
+        }
+
+        val destRootDocId = DocumentsContract.getTreeDocumentId(destTreeUri)
+        val destRootUri = DocumentsContract.buildDocumentUriUsingTree(destTreeUri, destRootDocId)
+        var exportedCount = 0
+        val failedItems = ArrayList<Pair<String, String>>()
+
+        books.forEachIndexed { index, book ->
+            val fileName = ComicCbzPacker.exportFileNameForBook(book)
+            onProgress(
+                BatchImportProgress(
+                    completedCount = index,
+                    totalCount = books.size,
+                    currentLabel = "正在导出《${book.title}》…",
+                ),
+            )
+            var createdDocUri: Uri? = null
+            runCatching {
+                createdDocUri = DocumentsContract.createDocument(
+                    context.contentResolver,
+                    destRootUri,
+                    "application/octet-stream",
+                    fileName,
+                ) ?: throw IllegalStateException("无法在目标目录创建文件：$fileName")
+
+                val outStream = context.contentResolver.openOutputStream(createdDocUri!!, "w")
+                    ?: throw IllegalStateException("无法写入目标文件：$fileName")
+                outStream.use { output ->
+                    writeBookToOutputStream(book, output)
+                }
+            }.onSuccess {
+                exportedCount++
+            }.onFailure { err ->
+                createdDocUri?.let { uri ->
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                }
+                failedItems.add(book.title to (err.message ?: "导出失败"))
+            }
+        }
+
+        onProgress(
+            BatchImportProgress(
+                completedCount = books.size,
+                totalCount = books.size,
+                currentLabel = "导出完成",
+            ),
+        )
+
+        BatchExportResult(
+            exportedCount = exportedCount,
+            failedItems = failedItems,
+        )
+    }
+
+    override suspend fun prepareBooksForShare(
+        bookIds: List<String>,
+        onProgress: (BatchImportProgress) -> Unit,
+    ): PreparedSharePayload = withContext(Dispatchers.IO) {
+        val books = bookIds.distinct().mapNotNull { database.bookDao().getById(it)?.toDomain() }
+        if (books.isEmpty()) {
+            return@withContext PreparedSharePayload(emptyList(), "*/*", emptyList(), 0)
+        }
+
+        val shareRoot = File(context.cacheDir, "shared_books")
+        cleanupStaleShareCache(shareRoot)
+        val sessionDir = File(shareRoot, "share_${System.currentTimeMillis()}").apply { mkdirs() }
+
+        val uris = ArrayList<Uri>(books.size)
+        val sharedBooks = ArrayList<Book>(books.size)
+        val usedFileNames = HashSet<String>(books.size)
+        var failedCount = 0
+
+        books.forEachIndexed { index, book ->
+            onProgress(
+                BatchImportProgress(
+                    completedCount = index,
+                    totalCount = books.size,
+                    currentLabel = "正在准备分享《${book.title}》…",
+                ),
+            )
+            runCatching {
+                val desiredName = ComicCbzPacker.exportFileNameForBook(book)
+                val uniqueName = makeUniqueFileName(desiredName, usedFileNames)
+                usedFileNames.add(uniqueName)
+                val stagedFile = File(sessionDir, uniqueName)
+                stagedFile.outputStream().use { out ->
+                    writeBookToOutputStream(book, out)
+                }
+                FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    stagedFile,
+                )
+            }.onSuccess { uri ->
+                uris.add(uri)
+                sharedBooks.add(book)
+            }.onFailure {
+                failedCount++
+            }
+        }
+
+        onProgress(
+            BatchImportProgress(
+                completedCount = books.size,
+                totalCount = books.size,
+                currentLabel = "准备完成",
+            ),
+        )
+
+        PreparedSharePayload(
+            uris = uris,
+            mimeType = ComicCbzPacker.shareMimeTypeForBooks(sharedBooks),
+            bookTitles = sharedBooks.map { it.title },
+            failedCount = failedCount,
+        )
+    }
+
+    override suspend fun deleteBooks(bookIds: List<String>): Int = withContext(Dispatchers.IO) {
+        val distinctIds = bookIds.distinct()
+        var deletedCount = 0
+        for (bookId in distinctIds) {
+            deleteBook(bookId)
+            deletedCount++
+        }
+        deletedCount
+    }
+
+    private data class PackedCbzResult(
+        val indexed: com.moyue.reader.core.comic.IndexedComicResult,
+        val cbzUri: Uri?,
+        val localFilePath: String,
+        val replacedOriginal: Boolean,
+    )
+
+    private fun packScannedImagesToCbzInPlace(
+        treeUri: Uri,
+        title: String,
+        images: List<ScannedFile>,
+        folderDocId: String?,
+        parentFolderDocId: String?,
+        outputDir: File,
+    ): PackedCbzResult {
+        val cbzFileName = ComicCbzPacker.sanitizeCbzFileName(title)
+        val entries = images.map { file ->
+            CbzSourceEntry(
+                entryName = file.name,
+                openInputStream = { context.contentResolver.openInputStream(Uri.parse(file.uri)) },
+            )
+        }
+
+        // Try writing directly into phone storage via SAF and replacing original loose images
+        val inPlaceAttempt = runCatching {
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val destDirDocId = parentFolderDocId ?: folderDocId ?: treeDocId
+            val destDirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, destDirDocId)
+            val deleteLeafFolderAfter = parentFolderDocId != null &&
+                folderDocId != null &&
+                folderDocId != treeDocId
+
+            val createdCbzUri = DocumentsContract.createDocument(
+                context.contentResolver,
+                destDirUri,
+                "application/octet-stream",
+                cbzFileName,
+            ) ?: throw SecurityException("无法在原文件夹创建 CBZ 文件")
+
+            try {
+                val outStream = context.contentResolver.openOutputStream(createdCbzUri, "w")
+                    ?: throw IllegalStateException("无法写入新建的 CBZ 文件")
+                outStream.use { out ->
+                    ComicCbzPacker.packStreamsToCbz(entries, out)
+                }
+
+                // Verify the created CBZ is readable & valid before deleting any original files!
+                val cbzSize = resolveFileSize(createdCbzUri)
+                val indexed = ComicArchiveIndexer.indexUri(
+                    context = context,
+                    uri = createdCbzUri,
+                    outputDir = outputDir,
+                    format = BookFormat.CBZ,
+                    fallbackTitle = title,
+                    knownSizeBytes = cbzSize,
+                )
+
+                // Now safely delete original loose image files
+                for (img in images) {
+                    runCatching {
+                        DocumentsContract.deleteDocument(context.contentResolver, Uri.parse(img.uri))
+                    }
+                }
+                // Remove the leaf folder if it is a subfolder and now empty
+                if (deleteLeafFolderAfter && folderDocId != null) {
+                    val isLeafEmpty = isSafDirectoryEmpty(treeUri, folderDocId)
+                    if (isLeafEmpty) {
+                        val leafDirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, folderDocId)
+                        runCatching {
+                            DocumentsContract.deleteDocument(context.contentResolver, leafDirUri)
+                        }
+                    }
+                }
+
+                PackedCbzResult(
+                    indexed = indexed,
+                    cbzUri = createdCbzUri,
+                    localFilePath = "",
+                    replacedOriginal = true,
+                )
+            } catch (t: Throwable) {
+                // Clean up broken partial CBZ if packing/verification failed; original images stay untouched
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, createdCbzUri) }
+                throw t
+            }
+        }
+
+        if (inPlaceAttempt.isSuccess) {
+            return inPlaceAttempt.getOrThrow()
+        }
+
+        val err = inPlaceAttempt.exceptionOrNull()
+        // If SAF provider denied write access (e.g., legacy read-only permission), fall back to app-private CBZ
+        if (err is SecurityException || err is UnsupportedOperationException) {
+            return packScannedImagesToLocalCbz(title, images, outputDir)
+        }
+        throw err ?: IllegalStateException("打包 CBZ 失败")
+    }
+
+    private fun packScannedImagesToLocalCbz(
+        title: String,
+        images: List<ScannedFile>,
+        outputDir: File,
+    ): PackedCbzResult {
+        outputDir.mkdirs()
+        val cbzFileName = ComicCbzPacker.sanitizeCbzFileName(title)
+        val localCbz = File(outputDir, cbzFileName)
+        val tmpCbz = File(outputDir, "$cbzFileName.tmp")
+        val entries = images.map { file ->
+            CbzSourceEntry(
+                entryName = file.name,
+                openInputStream = { context.contentResolver.openInputStream(Uri.parse(file.uri)) },
+            )
+        }
+        try {
+            tmpCbz.outputStream().use { out ->
+                ComicCbzPacker.packStreamsToCbz(entries, out)
+            }
+            replaceFileAtomically(tmpCbz, localCbz)
+            val indexed = ComicArchiveIndexer.indexFile(
+                file = localCbz,
+                outputDir = outputDir,
+                format = BookFormat.CBZ,
+                fallbackTitle = title,
+            )
+            return PackedCbzResult(
+                indexed = indexed,
+                cbzUri = null,
+                localFilePath = localCbz.absolutePath,
+                replacedOriginal = false,
+            )
+        } catch (t: Throwable) {
+            tmpCbz.delete()
+            throw t
+        }
+    }
+
+    private fun writeBookToOutputStream(book: Book, outputStream: java.io.OutputStream) {
+        if (book.format == BookFormat.COMIC_FOLDER) {
+            val manifestFile = File(book.contentFilePath)
+            if (!manifestFile.exists()) {
+                throw IllegalStateException("找不到图集索引文件")
+            }
+            val manifest = ComicManifestStore.read(manifestFile)
+            val entries = manifest.pages.map { page ->
+                CbzSourceEntry(
+                    entryName = page.displayName.ifBlank { "page_${page.index + 1}.jpg" },
+                    openInputStream = { context.contentResolver.openInputStream(Uri.parse(page.locator)) },
+                )
+            }
+            ComicCbzPacker.packStreamsToCbz(entries, outputStream)
+            return
+        }
+
+        if (!book.sourceUri.isNullOrBlank()) {
+            val uri = Uri.parse(book.sourceUri)
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("无法读取原文件，可能原文件已被移动或删除")
+            input.use { it.copyTo(outputStream, 32 * 1024) }
+            return
+        }
+
+        val sourceFile = File(book.sourceFilePath)
+        val fallbackFile = if (book.format == BookFormat.TXT) File(book.contentFilePath) else null
+        val fileToCopy = when {
+            sourceFile.exists() && sourceFile.isFile -> sourceFile
+            fallbackFile != null && fallbackFile.exists() && fallbackFile.isFile -> fallbackFile
+            else -> throw IllegalStateException("找不到可导出的本地文件")
+        }
+        fileToCopy.inputStream().use { it.copyTo(outputStream, 32 * 1024) }
+    }
+
+    private fun isSafDirectoryEmpty(treeUri: Uri, dirDocId: String): Boolean {
+        return runCatching {
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+            context.contentResolver.query(
+                childrenUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                !cursor.moveToFirst()
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun takePersistableReadWritePermission(uri: Uri) {
+        val readWrite = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, readWrite)
+        }.onFailure {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+        }
+    }
+
+    private fun cleanupStaleShareCache(shareRoot: File) {
+        if (!shareRoot.exists()) return
+        val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
+        shareRoot.listFiles()?.forEach { child ->
+            if (child.lastModified() < cutoff) {
+                child.deleteRecursively()
+            }
+        }
+    }
+
+    private fun makeUniqueFileName(candidate: String, usedNames: Set<String>): String {
+        if (candidate !in usedNames) return candidate
+        val dot = candidate.lastIndexOf('.')
+        val stem = if (dot > 0) candidate.substring(0, dot) else candidate
+        val ext = if (dot > 0) candidate.substring(dot) else ""
+        var counter = 2
+        while (true) {
+            val next = "${stem}_$counter$ext"
+            if (next !in usedNames) return next
+            counter++
+        }
     }
 
     private fun scanDocumentTree(
@@ -716,9 +1226,14 @@ class BookRepositoryImpl(
                 ?: fallbackRootName
             val visitedDocIds = HashSet<String>()
 
-            fun scanByDocId(docId: String, dirName: String, depth: Int): ScannedDirectory {
+            fun scanByDocId(
+                docId: String,
+                parentDocId: String?,
+                dirName: String,
+                depth: Int,
+            ): ScannedDirectory {
                 if (depth > MAX_FOLDER_SCAN_DEPTH || !visitedDocIds.add(docId)) {
-                    return ScannedDirectory(name = dirName)
+                    return ScannedDirectory(name = dirName, docId = docId, parentDocId = parentDocId)
                 }
                 val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
                 val files = ArrayList<ScannedFile>()
@@ -749,7 +1264,7 @@ class BookRepositoryImpl(
                         }
                         val isDirectory = mimeType == DocumentsContract.Document.MIME_TYPE_DIR
                         if (isDirectory) {
-                            subDirs.add(scanByDocId(childId, childName, depth + 1))
+                            subDirs.add(scanByDocId(childId, docId, childName, depth + 1))
                         } else {
                             val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
                                 cursor.getLong(sizeIdx).coerceAtLeast(0L)
@@ -771,10 +1286,12 @@ class BookRepositoryImpl(
                     name = dirName,
                     files = files,
                     subdirectories = subDirs,
+                    docId = docId,
+                    parentDocId = parentDocId,
                 )
             }
 
-            scanByDocId(rootDocId, rootName.trim().ifEmpty { fallbackRootName }, 0)
+            scanByDocId(rootDocId, null, rootName.trim().ifEmpty { fallbackRootName }, 0)
         }
 
         if (fastResult.isSuccess) {
@@ -786,9 +1303,15 @@ class BookRepositoryImpl(
             ?: throw IllegalArgumentException("无法访问所选文件夹，请重新授权")
         val rootName = rootDoc.name?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackRootName
 
-        fun scanDocFile(dir: DocumentFile, dirName: String, depth: Int): ScannedDirectory {
+        fun scanDocFile(
+            dir: DocumentFile,
+            parentDocId: String?,
+            dirName: String,
+            depth: Int,
+        ): ScannedDirectory {
+            val currentDocId = runCatching { DocumentsContract.getDocumentId(dir.uri) }.getOrNull()
             if (depth > MAX_FOLDER_SCAN_DEPTH) {
-                return ScannedDirectory(name = dirName)
+                return ScannedDirectory(name = dirName, docId = currentDocId, parentDocId = parentDocId)
             }
             val files = ArrayList<ScannedFile>()
             val subDirs = ArrayList<ScannedDirectory>()
@@ -798,7 +1321,7 @@ class BookRepositoryImpl(
                     continue
                 }
                 if (child.isDirectory) {
-                    subDirs.add(scanDocFile(child, childName, depth + 1))
+                    subDirs.add(scanDocFile(child, currentDocId, childName, depth + 1))
                 } else if (child.isFile) {
                     files.add(
                         ScannedFile(
@@ -809,10 +1332,16 @@ class BookRepositoryImpl(
                     )
                 }
             }
-            return ScannedDirectory(name = dirName, files = files, subdirectories = subDirs)
+            return ScannedDirectory(
+                name = dirName,
+                files = files,
+                subdirectories = subDirs,
+                docId = currentDocId,
+                parentDocId = parentDocId,
+            )
         }
 
-        return scanDocFile(rootDoc, rootName, 0)
+        return scanDocFile(rootDoc, null, rootName, 0)
     }
 
     private fun queryDocumentDisplayName(docUri: Uri): String? {

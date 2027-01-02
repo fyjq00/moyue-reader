@@ -24,14 +24,18 @@ import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderDelete
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Output
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
@@ -536,6 +540,119 @@ internal fun ConfirmDissolveCollectionDialog(
     )
 }
 
+@Composable
+internal fun BatchMoveBooksToCollectionDialog(
+    selectedCount: Int,
+    collectionOptions: List<CollectionHierarchyOption>,
+    onDismiss: () -> Unit,
+    onSelectCollection: (String?) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("批量移入书集")
+                Text(
+                    text = "已选 $selectedCount 本书籍",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSelectCollection(null) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Output,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "移出书集（放回主书架）",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                }
+
+                if (collectionOptions.isEmpty()) {
+                    Text(
+                        text = "当前书架暂无书集。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(
+                            items = collectionOptions,
+                            key = { it.collection.id },
+                        ) { option ->
+                            val indentDp = (option.depth.coerceAtMost(4) * 14).dp
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSelectCollection(option.collection.id) }
+                                    .padding(start = 8.dp + indentDp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = option.displayName,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "共 ${option.totalBookCount} 本",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun BookActionsBottomSheet(
@@ -544,6 +661,10 @@ internal fun BookActionsBottomSheet(
     onOpen: () -> Unit,
     onEditMetadata: () -> Unit,
     onEditTxt: (() -> Unit)? = null,
+    onPackToCbz: (() -> Unit)? = null,
+    onShare: () -> Unit,
+    onExport: () -> Unit,
+    onEnterMultiSelect: () -> Unit,
     onMoveToCollection: () -> Unit,
     onRequestDelete: () -> Unit,
 ) {
@@ -556,6 +677,7 @@ internal fun BookActionsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(bottom = 24.dp),
         ) {
             Column(
@@ -615,6 +737,44 @@ internal fun BookActionsBottomSheet(
                     },
                 )
             }
+            if (onPackToCbz != null) {
+                ListItem(
+                    headlineContent = { Text("打包为 CBZ 格式") },
+                    supportingContent = { Text("将散图文件夹打包为 .cbz 并同步替换原散图") },
+                    leadingContent = {
+                        Icon(Icons.Rounded.FolderZip, contentDescription = null)
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable {
+                        onDismiss()
+                        onPackToCbz()
+                    },
+                )
+            }
+            ListItem(
+                headlineContent = { Text("分享书籍") },
+                supportingContent = { Text("通过系统通用接口分享给其他应用") },
+                leadingContent = {
+                    Icon(Icons.Rounded.Share, contentDescription = null)
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onShare()
+                },
+            )
+            ListItem(
+                headlineContent = { Text("导出到文件夹") },
+                supportingContent = { Text("保存到手机指定目录（散图自动导出为 CBZ）") },
+                leadingContent = {
+                    Icon(Icons.Rounded.FileDownload, contentDescription = null)
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onExport()
+                },
+            )
             ListItem(
                 headlineContent = {
                     Text(if (book.collectionId == null) "移入书集" else "更换或移出书集")
@@ -626,6 +786,18 @@ internal fun BookActionsBottomSheet(
                 modifier = Modifier.clickable {
                     onDismiss()
                     onMoveToCollection()
+                },
+            )
+            ListItem(
+                headlineContent = { Text("批量多选") },
+                supportingContent = { Text("选中多本书籍批量导出、分享、打包或删除") },
+                leadingContent = {
+                    Icon(Icons.Rounded.Checklist, contentDescription = null)
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onEnterMultiSelect()
                 },
             )
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
@@ -659,6 +831,7 @@ internal fun CollectionActionsBottomSheet(
     onAddBooks: () -> Unit,
     onCreateSubCollection: () -> Unit,
     onMoveCollection: () -> Unit,
+    onPackCbz: (() -> Unit)? = null,
     onRename: () -> Unit,
     onDissolve: () -> Unit,
 ) {
@@ -669,6 +842,7 @@ internal fun CollectionActionsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(bottom = 24.dp),
         ) {
             Column(
@@ -727,6 +901,20 @@ internal fun CollectionActionsBottomSheet(
                     onCreateSubCollection()
                 },
             )
+            if (onPackCbz != null) {
+                ListItem(
+                    headlineContent = { Text("打包书集内散图漫画为 CBZ") },
+                    supportingContent = { Text("共 ${folder.comicFolderBookCount} 部散图漫画，同步替换原散图") },
+                    leadingContent = {
+                        Icon(Icons.Rounded.FolderZip, contentDescription = null)
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable {
+                        onDismiss()
+                        onPackCbz()
+                    },
+                )
+            }
             ListItem(
                 headlineContent = { Text("移动到其他书集") },
                 leadingContent = {

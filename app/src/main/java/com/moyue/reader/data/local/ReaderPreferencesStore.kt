@@ -94,6 +94,10 @@ class ReaderPreferencesStore(
         update { it.copy(comicScaleType = scaleType) }
     }
 
+    fun setPackComicFolderToCbz(enabled: Boolean) {
+        update { it.copy(packComicFolderToCbz = enabled) }
+    }
+
     fun update(transform: (ReaderSettings) -> ReaderSettings) {
         synchronized(lock) {
             val updated = transform(_settings.value)
@@ -181,6 +185,10 @@ class ReaderPreferencesStore(
                 defaults.comicDarkBackground,
             ),
             comicScaleType = comicScale,
+            packComicFolderToCbz = prefs.getBoolean(
+                KEY_PACK_COMIC_FOLDER_TO_CBZ,
+                defaults.packComicFolderToCbz,
+            ),
         )
     }
 
@@ -203,6 +211,7 @@ class ReaderPreferencesStore(
             .putBoolean(KEY_COMIC_VOLUME_KEY_PAGING, settings.comicVolumeKeyPaging)
             .putBoolean(KEY_COMIC_DARK_BACKGROUND, settings.comicDarkBackground)
             .putString(KEY_COMIC_SCALE_TYPE, settings.comicScaleType.name)
+            .putBoolean(KEY_PACK_COMIC_FOLDER_TO_CBZ, settings.packComicFolderToCbz)
             .apply()
     }
 
@@ -226,5 +235,6 @@ class ReaderPreferencesStore(
         private const val KEY_COMIC_VOLUME_KEY_PAGING = "comic_volume_key_paging"
         private const val KEY_COMIC_DARK_BACKGROUND = "comic_dark_background"
         private const val KEY_COMIC_SCALE_TYPE = "comic_scale_type"
+        private const val KEY_PACK_COMIC_FOLDER_TO_CBZ = "pack_comic_folder_to_cbz"
     }
 }

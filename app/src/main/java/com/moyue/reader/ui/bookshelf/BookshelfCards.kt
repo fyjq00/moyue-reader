@@ -20,21 +20,27 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FolderDelete
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -123,6 +129,8 @@ private val LiteraryCoverPalettes = listOf(
 internal fun BookGridTile(
     item: BookshelfBookItem,
     collectionTag: String? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onOpen: () -> Unit,
     onLongPress: () -> Unit,
 ) {
@@ -137,6 +145,12 @@ internal fun BookGridTile(
         else -> "已读 ${(progressFraction * 100f).toInt().coerceIn(1, 99)}%"
     }
     val shape = RoundedCornerShape(8.dp)
+    val borderColor = if (isSelectionMode && isSelected) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    val borderWidth = if (isSelectionMode && isSelected) 2.2.dp else 0.8.dp
 
     Column(
         modifier = Modifier
@@ -153,7 +167,7 @@ internal fun BookGridTile(
                 .aspectRatio(0.72f)
                 .shadow(elevation = 2.dp, shape = shape, clip = false)
                 .clip(shape)
-                .border(0.8.dp, MaterialTheme.colorScheme.outlineVariant, shape),
+                .border(borderWidth, borderColor, shape),
         ) {
             BookCoverArtwork(
                 title = item.displayTitle,
@@ -163,8 +177,17 @@ internal fun BookGridTile(
                 compact = false,
             )
 
+            if (isSelectionMode) {
+                SelectionCircleBadge(
+                    isSelected = isSelected,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp),
+                )
+            }
+
             // Top-right "读完" ribbon badge
-            if (isFinished) {
+            if (isFinished && !isSelectionMode) {
                 Surface(
                     color = MaterialTheme.colorScheme.primary,
                     shape = RoundedCornerShape(bottomStart = 7.dp),
@@ -251,10 +274,20 @@ internal fun BookGridTile(
 @Composable
 internal fun CollectionGridTile(
     folder: BookshelfEntry.CollectionFolder,
+    isSelectionMode: Boolean = false,
+    selectedBookCount: Int = 0,
     onOpen: () -> Unit,
     onLongPress: () -> Unit,
 ) {
     val folderShape = RoundedCornerShape(10.dp)
+    val isAllSelected = folder.totalBookCount > 0 && selectedBookCount >= folder.totalBookCount
+    val isPartialSelected = selectedBookCount > 0 && !isAllSelected
+    val borderColor = if (isSelectionMode && (isAllSelected || isPartialSelected)) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    val borderWidth = if (isSelectionMode && (isAllSelected || isPartialSelected)) 2.dp else 1.dp
 
     Column(
         modifier = Modifier
@@ -271,7 +304,7 @@ internal fun CollectionGridTile(
                 .aspectRatio(0.72f),
             shape = folderShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            border = BorderStroke(borderWidth, borderColor),
             tonalElevation = 1.dp,
         ) {
             Box(
@@ -283,6 +316,13 @@ internal fun CollectionGridTile(
                     books = folder.previewBooks,
                     modifier = Modifier.fillMaxSize(),
                 )
+                if (isSelectionMode) {
+                    SelectionCircleBadge(
+                        isSelected = isAllSelected,
+                        partialCount = if (isPartialSelected) selectedBookCount else null,
+                        modifier = Modifier.align(Alignment.TopStart),
+                    )
+                }
                 if (folder.subCollectionCount > 0) {
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
@@ -339,9 +379,15 @@ internal fun CollectionGridTile(
 internal fun BookshelfBookCard(
     item: BookshelfBookItem,
     collectionTag: String? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onOpen: () -> Unit,
     onEditMetadata: () -> Unit,
     onEditTxt: (() -> Unit)? = null,
+    onPackToCbz: (() -> Unit)? = null,
+    onExport: () -> Unit = {},
+    onShare: () -> Unit = {},
+    onEnterMultiSelect: () -> Unit = {},
     onMoveToCollection: () -> Unit,
     onRequestDelete: () -> Unit,
 ) {
@@ -369,11 +415,19 @@ internal fun BookshelfBookCard(
             .clickable(onClick = onOpen),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = if (isSelectionMode && isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            },
         ),
         border = BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant,
+            width = if (isSelectionMode && isSelected) 1.8.dp else 1.dp,
+            color = if (isSelectionMode && isSelected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            },
         ),
     ) {
         Row(
@@ -382,6 +436,13 @@ internal fun BookshelfBookCard(
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (isSelectionMode) {
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onOpen() },
+                    modifier = Modifier.padding(end = 6.dp),
+                )
+            }
             BookCoverThumbnail(
                 title = item.displayTitle,
                 author = item.displayAuthor,
@@ -407,48 +468,70 @@ internal fun BookshelfBookCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    Box {
-                        IconButton(
-                            onClick = { menuExpanded = true },
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.MoreVert,
-                                contentDescription = "书籍操作",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp),
+                    if (!isSelectionMode) {
+                        Box {
+                            IconButton(
+                                onClick = { menuExpanded = true },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "书籍操作",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            BookCardOverflowMenu(
+                                expanded = menuExpanded,
+                                inCollection = book.collectionId != null,
+                                isTxtBook = book.format == BookFormat.TXT,
+                                onDismiss = { menuExpanded = false },
+                                onOpen = {
+                                    menuExpanded = false
+                                    onOpen()
+                                },
+                                onEditMetadata = {
+                                    menuExpanded = false
+                                    onEditMetadata()
+                                },
+                                onEditTxt = if (book.format == BookFormat.TXT && onEditTxt != null) {
+                                    {
+                                        menuExpanded = false
+                                        onEditTxt()
+                                    }
+                                } else {
+                                    null
+                                },
+                                onPackToCbz = if (book.format == BookFormat.COMIC_FOLDER && onPackToCbz != null) {
+                                    {
+                                        menuExpanded = false
+                                        onPackToCbz()
+                                    }
+                                } else {
+                                    null
+                                },
+                                onShare = {
+                                    menuExpanded = false
+                                    onShare()
+                                },
+                                onExport = {
+                                    menuExpanded = false
+                                    onExport()
+                                },
+                                onEnterMultiSelect = {
+                                    menuExpanded = false
+                                    onEnterMultiSelect()
+                                },
+                                onMoveToCollection = {
+                                    menuExpanded = false
+                                    onMoveToCollection()
+                                },
+                                onDelete = {
+                                    menuExpanded = false
+                                    onRequestDelete()
+                                },
                             )
                         }
-                        BookCardOverflowMenu(
-                            expanded = menuExpanded,
-                            inCollection = book.collectionId != null,
-                            isTxtBook = book.format == BookFormat.TXT,
-                            onDismiss = { menuExpanded = false },
-                            onOpen = {
-                                menuExpanded = false
-                                onOpen()
-                            },
-                            onEditMetadata = {
-                                menuExpanded = false
-                                onEditMetadata()
-                            },
-                            onEditTxt = if (book.format == BookFormat.TXT && onEditTxt != null) {
-                                {
-                                    menuExpanded = false
-                                    onEditTxt()
-                                }
-                            } else {
-                                null
-                            },
-                            onMoveToCollection = {
-                                menuExpanded = false
-                                onMoveToCollection()
-                            },
-                            onDelete = {
-                                menuExpanded = false
-                                onRequestDelete()
-                            },
-                        )
                     }
                 }
 
@@ -520,14 +603,19 @@ internal fun BookshelfBookCard(
 @Composable
 internal fun BookshelfCollectionListCard(
     folder: BookshelfEntry.CollectionFolder,
+    isSelectionMode: Boolean = false,
+    selectedBookCount: Int = 0,
     onOpen: () -> Unit,
     onAddBooks: () -> Unit,
     onCreateSubCollection: () -> Unit,
     onMoveCollection: () -> Unit,
+    onPackCbz: (() -> Unit)? = null,
     onRename: () -> Unit,
     onDissolve: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val isAllSelected = folder.totalBookCount > 0 && selectedBookCount >= folder.totalBookCount
+    val isHighlighted = isSelectionMode && selectedBookCount > 0
 
     val previewTitles = remember(folder.previewBooks, folder.totalBookCount, folder.subCollectionCount) {
         if (folder.previewBooks.isEmpty()) {
@@ -547,15 +635,23 @@ internal fun BookshelfCollectionListCard(
             .fillMaxWidth()
             .combinedClickable(
                 onClick = onOpen,
-                onLongClick = { menuExpanded = true },
+                onLongClick = { if (!isSelectionMode) menuExpanded = true },
             ),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = if (isHighlighted) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            },
         ),
         border = BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant,
+            width = if (isHighlighted) 1.8.dp else 1.dp,
+            color = if (isHighlighted) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            },
         ),
     ) {
         Row(
@@ -564,6 +660,13 @@ internal fun BookshelfCollectionListCard(
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (isSelectionMode) {
+                Checkbox(
+                    checked = isAllSelected,
+                    onCheckedChange = { onOpen() },
+                    modifier = Modifier.padding(end = 6.dp),
+                )
+            }
             Surface(
                 modifier = Modifier
                     .width(74.dp)
@@ -603,46 +706,56 @@ internal fun BookshelfCollectionListCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Box {
-                        IconButton(
-                            onClick = { menuExpanded = true },
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.MoreVert,
-                                contentDescription = "书集操作",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp),
+                    if (!isSelectionMode) {
+                        Box {
+                            IconButton(
+                                onClick = { menuExpanded = true },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "书集操作",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            CollectionOverflowMenu(
+                                expanded = menuExpanded,
+                                onDismiss = { menuExpanded = false },
+                                onOpen = {
+                                    menuExpanded = false
+                                    onOpen()
+                                },
+                                onAddBooks = {
+                                    menuExpanded = false
+                                    onAddBooks()
+                                },
+                                onCreateSubCollection = {
+                                    menuExpanded = false
+                                    onCreateSubCollection()
+                                },
+                                onMoveCollection = {
+                                    menuExpanded = false
+                                    onMoveCollection()
+                                },
+                                onPackCbz = if (folder.comicFolderBookCount > 0 && onPackCbz != null) {
+                                    {
+                                        menuExpanded = false
+                                        onPackCbz()
+                                    }
+                                } else {
+                                    null
+                                },
+                                onRename = {
+                                    menuExpanded = false
+                                    onRename()
+                                },
+                                onDissolve = {
+                                    menuExpanded = false
+                                    onDissolve()
+                                },
                             )
                         }
-                        CollectionOverflowMenu(
-                            expanded = menuExpanded,
-                            onDismiss = { menuExpanded = false },
-                            onOpen = {
-                                menuExpanded = false
-                                onOpen()
-                            },
-                            onAddBooks = {
-                                menuExpanded = false
-                                onAddBooks()
-                            },
-                            onCreateSubCollection = {
-                                menuExpanded = false
-                                onCreateSubCollection()
-                            },
-                            onMoveCollection = {
-                                menuExpanded = false
-                                onMoveCollection()
-                            },
-                            onRename = {
-                                menuExpanded = false
-                                onRename()
-                            },
-                            onDissolve = {
-                                menuExpanded = false
-                                onDissolve()
-                            },
-                        )
                     }
                 }
 
@@ -891,6 +1004,41 @@ private fun BookCoverArtwork(
 }
 
 @Composable
+private fun SelectionCircleBadge(
+    isSelected: Boolean,
+    partialCount: Int? = null,
+    modifier: Modifier = Modifier,
+) {
+    val bgColor = when {
+        isSelected || partialCount != null -> MaterialTheme.colorScheme.primary
+        else -> Color.Black.copy(alpha = 0.45f)
+    }
+    Box(
+        modifier = modifier
+            .size(22.dp)
+            .clip(CircleShape)
+            .background(bgColor)
+            .border(1.5.dp, Color.White, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            isSelected -> Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = "已选中",
+                tint = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size(14.dp),
+            )
+            partialCount != null -> Text(
+                text = partialCount.coerceAtMost(99).toString(),
+                color = MaterialTheme.colorScheme.onPrimary,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+@Composable
 private fun BookCardOverflowMenu(
     expanded: Boolean,
     inCollection: Boolean,
@@ -899,6 +1047,10 @@ private fun BookCardOverflowMenu(
     onOpen: () -> Unit,
     onEditMetadata: () -> Unit,
     onEditTxt: (() -> Unit)?,
+    onPackToCbz: (() -> Unit)?,
+    onShare: () -> Unit,
+    onExport: () -> Unit,
+    onEnterMultiSelect: () -> Unit,
     onMoveToCollection: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -923,10 +1075,32 @@ private fun BookCardOverflowMenu(
                 onClick = onEditTxt,
             )
         }
+        if (onPackToCbz != null) {
+            DropdownMenuItem(
+                text = { Text("打包为 CBZ 格式") },
+                leadingIcon = { Icon(Icons.Rounded.FolderZip, contentDescription = null) },
+                onClick = onPackToCbz,
+            )
+        }
+        DropdownMenuItem(
+            text = { Text("分享书籍") },
+            leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+            onClick = onShare,
+        )
+        DropdownMenuItem(
+            text = { Text("导出到文件夹") },
+            leadingIcon = { Icon(Icons.Rounded.FileDownload, contentDescription = null) },
+            onClick = onExport,
+        )
         DropdownMenuItem(
             text = { Text(if (inCollection) "更换或移出书集" else "移入书集") },
             leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null) },
             onClick = onMoveToCollection,
+        )
+        DropdownMenuItem(
+            text = { Text("批量多选") },
+            leadingIcon = { Icon(Icons.Rounded.Checklist, contentDescription = null) },
+            onClick = onEnterMultiSelect,
         )
         HorizontalDivider()
         DropdownMenuItem(
@@ -951,6 +1125,7 @@ private fun CollectionOverflowMenu(
     onAddBooks: () -> Unit,
     onCreateSubCollection: () -> Unit,
     onMoveCollection: () -> Unit,
+    onPackCbz: (() -> Unit)?,
     onRename: () -> Unit,
     onDissolve: () -> Unit,
 ) {
@@ -973,6 +1148,13 @@ private fun CollectionOverflowMenu(
             leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
             onClick = onCreateSubCollection,
         )
+        if (onPackCbz != null) {
+            DropdownMenuItem(
+                text = { Text("打包散图漫画为 CBZ") },
+                leadingIcon = { Icon(Icons.Rounded.FolderZip, contentDescription = null) },
+                onClick = onPackCbz,
+            )
+        }
         DropdownMenuItem(
             text = { Text("移动到其他书集") },
             leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null) },

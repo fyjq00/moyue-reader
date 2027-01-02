@@ -25,6 +25,8 @@ data class ComicManifest(
     val author: String,
     val pages: List<ComicPageEntry>,
     val sections: List<ComicSection>,
+    val folderDocId: String? = null,
+    val parentFolderDocId: String? = null,
 ) {
     companion object {
         const val MANIFEST_VERSION = 1

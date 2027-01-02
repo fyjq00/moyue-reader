@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="shared_books"
+        path="shared_books/" />
+    <files-path
+        name="private_books"
+        path="books/" />
+</paths>

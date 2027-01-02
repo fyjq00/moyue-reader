@@ -169,6 +169,8 @@ object ComicArchiveIndexer {
         title: String,
         images: List<ScannedFile>,
         outputDir: File,
+        folderDocId: String? = null,
+        parentFolderDocId: String? = null,
     ): IndexedComicResult {
         outputDir.mkdirs()
         if (images.isEmpty()) {
@@ -204,6 +206,8 @@ object ComicArchiveIndexer {
             author = "本地图集",
             pages = pages,
             sections = sections,
+            folderDocId = folderDocId,
+            parentFolderDocId = parentFolderDocId,
         )
         return IndexedComicResult(manifest = manifest, coverPath = coverPath, fileSizeBytes = totalSize)
     }

@@ -46,4 +46,5 @@ data class ReaderSettings(
     val comicVolumeKeyPaging: Boolean = true,
     val comicDarkBackground: Boolean = true,
     val comicScaleType: ComicScaleType = ComicScaleType.FIT_SCREEN,
+    val packComicFolderToCbz: Boolean = false,
 )

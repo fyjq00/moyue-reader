@@ -292,6 +292,77 @@ class BookshelfCollectionTest {
         assertEquals(listOf("a"), state.collectionBreadcrumbs.map { it.id })
     }
 
+    @Test
+    fun `preferences store persists packComicFolderToCbz toggle defaulting to false`() {
+        val prefs = InMemorySharedPreferences()
+        val store1 = ReaderPreferencesStore(prefs)
+        assertEquals(false, store1.currentSettings.packComicFolderToCbz)
+
+        store1.setPackComicFolderToCbz(true)
+        assertEquals(true, store1.currentSettings.packComicFolderToCbz)
+
+        val store2 = ReaderPreferencesStore(prefs)
+        assertEquals(true, store2.currentSettings.packComicFolderToCbz)
+    }
+
+    @Test
+    fun `selection mode tracks valid selected books, comic folder count, and collection scopes`() {
+        val rootCol = BookCollection(
+            id = "col-root",
+            name = "漫画大合集",
+            shelfType = com.moyue.reader.domain.model.BookshelfTab.COMIC.name,
+        )
+        val subCol = BookCollection(
+            id = "col-sub",
+            name = "子系列",
+            shelfType = com.moyue.reader.domain.model.BookshelfTab.COMIC.name,
+            parentId = "col-root",
+        )
+        val folderComic = Book(
+            id = "c-folder",
+            title = "散图第1话",
+            author = "本地图集",
+            format = BookFormat.COMIC_FOLDER,
+            sourceFilePath = "",
+            contentFilePath = "/tmp/c1.json",
+            collectionId = "col-sub",
+        )
+        val cbzComic = Book(
+            id = "c-cbz",
+            title = "已打包第2话",
+            author = "本地漫画",
+            format = BookFormat.CBZ,
+            sourceFilePath = "",
+            contentFilePath = "/tmp/c2.json",
+            collectionId = null,
+        )
+        val novel = sampleBook(id = "n1", title = "小说")
+
+        val state = BookshelfViewModel.buildBookshelfUiState(
+            allBooks = listOf(folderComic, cbzComic, novel),
+            collections = listOf(rootCol, subCol),
+            settings = ReaderSettings(),
+            sortMode = BookshelfSortMode.NAME,
+            query = "",
+            isSearchActive = false,
+            activeCollectionId = "col-root",
+            isImporting = false,
+            importingMessage = "",
+            chineseConverter = converter,
+            activeTab = com.moyue.reader.domain.model.BookshelfTab.COMIC,
+            isSelectionMode = true,
+            selectedBookIds = setOf("c-folder", "c-cbz", "n1", "deleted-id"),
+        )
+
+        assertTrue(state.isSelectionMode)
+        // Filters out novel from other tab and non-existent book IDs
+        assertEquals(setOf("c-folder", "c-cbz"), state.selectedBookIds)
+        assertEquals(1, state.selectedComicFolderCount)
+        assertEquals(setOf("c-folder"), state.currentScopeBookIds)
+        assertEquals(setOf("c-folder"), state.collectionAllBookIds["col-root"])
+        assertEquals(1, state.collectionComicFolderCounts["col-root"])
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

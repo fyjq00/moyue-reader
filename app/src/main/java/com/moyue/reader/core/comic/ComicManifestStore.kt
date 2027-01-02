@@ -13,6 +13,12 @@ object ComicManifestStore {
             put("format", manifest.format.name)
             put("title", manifest.title)
             put("author", manifest.author)
+            if (!manifest.folderDocId.isNullOrBlank()) {
+                put("folderDocId", manifest.folderDocId)
+            }
+            if (!manifest.parentFolderDocId.isNullOrBlank()) {
+                put("parentFolderDocId", manifest.parentFolderDocId)
+            }
             put(
                 "sections",
                 JSONArray().apply {
@@ -94,6 +100,8 @@ object ComicManifestStore {
             author = author,
             pages = pages,
             sections = sections,
+            folderDocId = root.optString("folderDocId", "").takeIf { it.isNotBlank() },
+            parentFolderDocId = root.optString("parentFolderDocId", "").takeIf { it.isNotBlank() },
         )
     }
 }

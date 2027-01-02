@@ -1,5 +1,8 @@
 package com.moyue.reader.ui.bookshelf
 
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,19 +40,24 @@ import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FolderDelete
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -74,6 +83,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -88,6 +98,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -102,6 +114,7 @@ import com.moyue.reader.domain.model.BookCollection
 import com.moyue.reader.domain.model.BookFormat
 import com.moyue.reader.domain.model.BookshelfLayoutMode
 import com.moyue.reader.domain.model.BookshelfTab
+import com.moyue.reader.domain.model.PreparedSharePayload
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -113,6 +126,7 @@ fun BookshelfScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val context = LocalContext.current
 
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showCollectionOverflowMenu by remember { mutableStateOf(false) }
@@ -121,6 +135,10 @@ fun BookshelfScreen(
     var showCreateTxtDialog by remember { mutableStateOf(false) }
 
     var bookPendingDeletion by remember { mutableStateOf<Book?>(null) }
+    var showBatchDeleteConfirmDialog by remember { mutableStateOf(false) }
+    var showBatchMoveDialog by remember { mutableStateOf(false) }
+    var pendingExportBookIds by remember { mutableStateOf<List<String>>(emptyList()) }
+
     var bookForEditMetadata by remember { mutableStateOf<Book?>(null) }
     var bookForActionSheet by remember { mutableStateOf<BookshelfBookItem?>(null) }
     var collectionForActionSheet by remember { mutableStateOf<BookshelfEntry.CollectionFolder?>(null) }
@@ -134,10 +152,13 @@ fun BookshelfScreen(
     var collectionPendingDissolve by remember { mutableStateOf<BookCollection?>(null) }
     var collectionForAddBooks by remember { mutableStateOf<BookCollection?>(null) }
 
-    BackHandler(enabled = uiState.isSearchActive) {
+    BackHandler(enabled = uiState.isSelectionMode) {
+        viewModel.exitSelectionMode()
+    }
+    BackHandler(enabled = !uiState.isSelectionMode && uiState.isSearchActive) {
         viewModel.toggleSearchActive(false)
     }
-    BackHandler(enabled = !uiState.isSearchActive && uiState.activeCollection != null) {
+    BackHandler(enabled = !uiState.isSelectionMode && !uiState.isSearchActive && uiState.activeCollection != null) {
         viewModel.navigateUpCollection()
     }
 
@@ -157,7 +178,11 @@ fun BookshelfScreen(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { treeUri ->
         if (treeUri != null) {
-            viewModel.importComicFolderUri(treeUri, activeCollection?.id)
+            viewModel.importComicFolderUri(
+                treeUri = treeUri,
+                targetParentCollectionId = activeCollection?.id,
+                packToCbz = uiState.settings.packComicFolderToCbz,
+            )
         }
     }
 
@@ -166,6 +191,23 @@ fun BookshelfScreen(
     ) { treeUri ->
         if (treeUri != null) {
             viewModel.importNovelFolderUri(treeUri, activeCollection?.id)
+        }
+    }
+
+    val openExportFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { destTreeUri ->
+        val ids = pendingExportBookIds
+        pendingExportBookIds = emptyList()
+        if (destTreeUri != null && ids.isNotEmpty()) {
+            viewModel.exportBooksToFolder(ids, destTreeUri)
+        }
+    }
+
+    val requestExportBooks = { ids: List<String> ->
+        if (ids.isNotEmpty()) {
+            pendingExportBookIds = ids
+            openExportFolderLauncher.launch(null)
         }
     }
 
@@ -203,50 +245,106 @@ fun BookshelfScreen(
         }
     }
 
+    LaunchedEffect(viewModel) {
+        viewModel.shareEvents.collect { payload ->
+            val launched = launchSystemShareChooser(context, payload)
+            if (!launched) {
+                snackbarHostState.showSnackbar("未找到可接收分享的应用")
+            }
+        }
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         bottomBar = {
-            if (activeCollection == null && !uiState.isSearchActive) {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    tonalElevation = 2.dp,
-                ) {
-                    NavigationBarItem(
-                        selected = uiState.activeTab == BookshelfTab.NOVEL,
-                        onClick = { viewModel.selectTab(BookshelfTab.NOVEL) },
-                        icon = {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.MenuBook,
-                                contentDescription = "小说书架",
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = if (uiState.novelCount > 0) "小说 (${uiState.novelCount})" else "小说",
-                            )
-                        },
+            when {
+                uiState.isSelectionMode -> {
+                    BatchSelectionActionBar(
+                        selectedCount = uiState.selectedBookIds.size,
+                        showPackCbz = isComicTab,
+                        canPackCbz = uiState.selectedComicFolderCount > 0,
+                        onShare = { viewModel.shareBooks(uiState.selectedBookIds.toList()) },
+                        onExport = { requestExportBooks(uiState.selectedBookIds.toList()) },
+                        onPackCbz = { viewModel.packComicFoldersToCbz(uiState.selectedBookIds.toList()) },
+                        onMove = { showBatchMoveDialog = true },
+                        onDelete = { showBatchDeleteConfirmDialog = true },
                     )
-                    NavigationBarItem(
-                        selected = uiState.activeTab == BookshelfTab.COMIC,
-                        onClick = { viewModel.selectTab(BookshelfTab.COMIC) },
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Rounded.CollectionsBookmark,
-                                contentDescription = "漫画书架",
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = if (uiState.comicCount > 0) "漫画 (${uiState.comicCount})" else "漫画",
-                            )
-                        },
-                    )
+                }
+
+                activeCollection == null && !uiState.isSearchActive -> {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        tonalElevation = 2.dp,
+                    ) {
+                        NavigationBarItem(
+                            selected = uiState.activeTab == BookshelfTab.NOVEL,
+                            onClick = { viewModel.selectTab(BookshelfTab.NOVEL) },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                                    contentDescription = "小说书架",
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (uiState.novelCount > 0) "小说 (${uiState.novelCount})" else "小说",
+                                )
+                            },
+                        )
+                        NavigationBarItem(
+                            selected = uiState.activeTab == BookshelfTab.COMIC,
+                            onClick = { viewModel.selectTab(BookshelfTab.COMIC) },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.CollectionsBookmark,
+                                    contentDescription = "漫画书架",
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (uiState.comicCount > 0) "漫画 (${uiState.comicCount})" else "漫画",
+                                )
+                            },
+                        )
+                    }
                 }
             }
         },
         topBar = {
             when {
+                uiState.isSelectionMode -> {
+                    val allScopeSelected = uiState.currentScopeBookIds.isNotEmpty() &&
+                        uiState.currentScopeBookIds.all { it in uiState.selectedBookIds }
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ),
+                        navigationIcon = {
+                            IconButton(onClick = viewModel::exitSelectionMode) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "退出多选",
+                                )
+                            }
+                        },
+                        title = {
+                            Text(
+                                text = "已选 ${uiState.selectedBookIds.size} 本",
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                        },
+                        actions = {
+                            TextButton(
+                                onClick = viewModel::toggleSelectAllInCurrentScope,
+                                enabled = uiState.currentScopeBookIds.isNotEmpty(),
+                            ) {
+                                Text(if (allScopeSelected) "取消全选" else "全选")
+                            }
+                        },
+                    )
+                }
+
                 uiState.isSearchActive -> {
                     TopAppBar(
                         colors = TopAppBarDefaults.topAppBarColors(
@@ -283,6 +381,7 @@ fun BookshelfScreen(
                 }
 
                 activeCollection != null -> {
+                    val activeComicFolderCount = uiState.collectionComicFolderCounts[activeCollection.id] ?: 0
                     TopAppBar(
                         colors = TopAppBarDefaults.topAppBarColors(
                             containerColor = MaterialTheme.colorScheme.background,
@@ -316,6 +415,14 @@ fun BookshelfScreen(
                             }
                         },
                         actions = {
+                            if (uiState.activeCollectionTotalBookCount > 0) {
+                                IconButton(onClick = { viewModel.enterSelectionMode() }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Checklist,
+                                        contentDescription = "多选管理",
+                                    )
+                                }
+                            }
                             IconButton(onClick = {
                                 createCollectionInitialBookId = null
                                 createCollectionParentId = activeCollection.id
@@ -383,6 +490,18 @@ fun BookshelfScreen(
                                             }
                                         },
                                     )
+                                    if (activeComicFolderCount > 0) {
+                                        DropdownMenuItem(
+                                            text = { Text("打包散图漫画为 CBZ ($activeComicFolderCount)") },
+                                            leadingIcon = {
+                                                Icon(Icons.Rounded.FolderZip, contentDescription = null)
+                                            },
+                                            onClick = {
+                                                showCollectionOverflowMenu = false
+                                                viewModel.packCollectionComicFoldersToCbz(activeCollection.id)
+                                            },
+                                        )
+                                    }
                                     HorizontalDivider()
                                     SortMenuItems(
                                         currentMode = uiState.sortMode,
@@ -467,6 +586,14 @@ fun BookshelfScreen(
                             }
                         },
                         actions = {
+                            if (uiState.totalBookCount > 0) {
+                                IconButton(onClick = { viewModel.enterSelectionMode() }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Checklist,
+                                        contentDescription = "多选管理",
+                                    )
+                                }
+                            }
                             IconButton(onClick = { viewModel.toggleSearchActive(true) }) {
                                 Icon(
                                     imageVector = Icons.Rounded.Search,
@@ -494,6 +621,18 @@ fun BookshelfScreen(
                                     expanded = showOverflowMenu,
                                     onDismissRequest = { showOverflowMenu = false },
                                 ) {
+                                    if (uiState.totalBookCount > 0) {
+                                        DropdownMenuItem(
+                                            text = { Text("批量多选管理") },
+                                            leadingIcon = {
+                                                Icon(Icons.Rounded.Checklist, contentDescription = null)
+                                            },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                viewModel.enterSelectionMode()
+                                            },
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text("新建书集") },
                                         leadingIcon = {
@@ -534,6 +673,20 @@ fun BookshelfScreen(
                                             onClick = {
                                                 showOverflowMenu = false
                                                 openComicFolderLauncher.launch(null)
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("导入散图时自动打包 CBZ") },
+                                            leadingIcon = {
+                                                Icon(Icons.Rounded.FolderZip, contentDescription = null)
+                                            },
+                                            trailingIcon = {
+                                                if (uiState.settings.packComicFolderToCbz) {
+                                                    Icon(Icons.Rounded.Check, contentDescription = null)
+                                                }
+                                            },
+                                            onClick = {
+                                                viewModel.setPackComicFolderToCbz(!uiState.settings.packComicFolderToCbz)
                                             },
                                         )
                                     } else {
@@ -586,7 +739,10 @@ fun BookshelfScreen(
             }
         },
         floatingActionButton = {
-            if (!uiState.isSearchActive && (activeCollection != null || uiState.totalBookCount > 0 || uiState.collections.isNotEmpty())) {
+            if (!uiState.isSelectionMode &&
+                !uiState.isSearchActive &&
+                (activeCollection != null || uiState.totalBookCount > 0 || uiState.collections.isNotEmpty())
+            ) {
                 ExtendedFloatingActionButton(
                     onClick = {
                         if (isComicTab) {
@@ -632,6 +788,10 @@ fun BookshelfScreen(
                             onBookLongPress = { bookForActionSheet = it },
                             onEditMetadata = { bookForEditMetadata = it },
                             onEditTxtBook = onEditTxtBook,
+                            onPackToCbz = { viewModel.packComicFoldersToCbz(listOf(it.id)) },
+                            onExportBook = { requestExportBooks(listOf(it.id)) },
+                            onShareBook = { viewModel.shareBooks(listOf(it.id)) },
+                            onEnterMultiSelect = { viewModel.enterSelectionMode(it.id) },
                             onMoveToCollection = { bookForMoveToCollection = it },
                             onRequestDelete = { bookPendingDeletion = it },
                         )
@@ -643,8 +803,12 @@ fun BookshelfScreen(
                         CollectionBreadcrumbBar(
                             breadcrumbs = uiState.collectionBreadcrumbs,
                             collectionDisplayNames = uiState.collectionDisplayNames,
-                            onRootClick = viewModel::closeCollection,
-                            onCrumbClick = { viewModel.openCollection(it.id) },
+                            onRootClick = {
+                                if (!uiState.isSelectionMode) viewModel.closeCollection()
+                            },
+                            onCrumbClick = {
+                                if (!uiState.isSelectionMode) viewModel.openCollection(it.id)
+                            },
                         )
                         if (uiState.activeCollectionEntries.isEmpty()) {
                             EmptyCollectionState(
@@ -675,14 +839,45 @@ fun BookshelfScreen(
                                 entries = uiState.activeCollectionEntries,
                                 summaryText = summaryText,
                                 isGridMode = isGridMode,
-                                onOpenBook = onOpenBook,
-                                onBookLongPress = { bookForActionSheet = it },
+                                isSelectionMode = uiState.isSelectionMode,
+                                selectedBookIds = uiState.selectedBookIds,
+                                collectionAllBookIds = uiState.collectionAllBookIds,
+                                onOpenBook = { book ->
+                                    if (uiState.isSelectionMode) {
+                                        viewModel.toggleBookSelection(book.id)
+                                    } else {
+                                        onOpenBook(book)
+                                    }
+                                },
+                                onBookLongPress = { item ->
+                                    if (uiState.isSelectionMode) {
+                                        viewModel.toggleBookSelection(item.book.id)
+                                    } else {
+                                        bookForActionSheet = item
+                                    }
+                                },
                                 onEditMetadata = { bookForEditMetadata = it },
                                 onEditTxtBook = onEditTxtBook,
+                                onPackBookToCbz = { viewModel.packComicFoldersToCbz(listOf(it.id)) },
+                                onExportBook = { requestExportBooks(listOf(it.id)) },
+                                onShareBook = { viewModel.shareBooks(listOf(it.id)) },
+                                onEnterMultiSelect = { viewModel.enterSelectionMode(it.id) },
                                 onMoveToCollection = { bookForMoveToCollection = it },
                                 onRequestDeleteBook = { bookPendingDeletion = it },
-                                onOpenCollection = { viewModel.openCollection(it.id) },
-                                onCollectionLongPress = { collectionForActionSheet = it },
+                                onOpenCollection = { col ->
+                                    if (uiState.isSelectionMode) {
+                                        viewModel.toggleCollectionSelection(col.id)
+                                    } else {
+                                        viewModel.openCollection(col.id)
+                                    }
+                                },
+                                onCollectionLongPress = { folder ->
+                                    if (uiState.isSelectionMode) {
+                                        viewModel.toggleCollectionSelection(folder.collection.id)
+                                    } else {
+                                        collectionForActionSheet = folder
+                                    }
+                                },
                                 onAddBooksToCollection = { collectionForAddBooks = it },
                                 onCreateSubCollection = { parent ->
                                     createCollectionInitialBookId = null
@@ -690,6 +885,7 @@ fun BookshelfScreen(
                                     showCreateCollectionDialog = true
                                 },
                                 onMoveCollection = { collectionForMove = it },
+                                onPackCollectionCbz = { viewModel.packCollectionComicFoldersToCbz(it.id) },
                                 onRenameCollection = { collectionPendingRename = it },
                                 onDissolveCollection = { collectionPendingDissolve = it },
                             )
@@ -700,6 +896,8 @@ fun BookshelfScreen(
                 uiState.totalBookCount == 0 && uiState.collections.isEmpty() -> {
                     if (isComicTab) {
                         EmptyComicShelfState(
+                            packFolderToCbz = uiState.settings.packComicFolderToCbz,
+                            onTogglePackFolderToCbz = viewModel::setPackComicFolderToCbz,
                             onImportComicFile = launchComicFilePicker,
                             onImportComicFolder = { openComicFolderLauncher.launch(null) },
                         )
@@ -723,14 +921,45 @@ fun BookshelfScreen(
                         entries = uiState.shelfEntries,
                         summaryText = summaryText,
                         isGridMode = isGridMode,
-                        onOpenBook = onOpenBook,
-                        onBookLongPress = { bookForActionSheet = it },
+                        isSelectionMode = uiState.isSelectionMode,
+                        selectedBookIds = uiState.selectedBookIds,
+                        collectionAllBookIds = uiState.collectionAllBookIds,
+                        onOpenBook = { book ->
+                            if (uiState.isSelectionMode) {
+                                viewModel.toggleBookSelection(book.id)
+                            } else {
+                                onOpenBook(book)
+                            }
+                        },
+                        onBookLongPress = { item ->
+                            if (uiState.isSelectionMode) {
+                                viewModel.toggleBookSelection(item.book.id)
+                            } else {
+                                bookForActionSheet = item
+                            }
+                        },
                         onEditMetadata = { bookForEditMetadata = it },
                         onEditTxtBook = onEditTxtBook,
+                        onPackBookToCbz = { viewModel.packComicFoldersToCbz(listOf(it.id)) },
+                        onExportBook = { requestExportBooks(listOf(it.id)) },
+                        onShareBook = { viewModel.shareBooks(listOf(it.id)) },
+                        onEnterMultiSelect = { viewModel.enterSelectionMode(it.id) },
                         onMoveToCollection = { bookForMoveToCollection = it },
                         onRequestDeleteBook = { bookPendingDeletion = it },
-                        onOpenCollection = { viewModel.openCollection(it.id) },
-                        onCollectionLongPress = { collectionForActionSheet = it },
+                        onOpenCollection = { col ->
+                            if (uiState.isSelectionMode) {
+                                viewModel.toggleCollectionSelection(col.id)
+                            } else {
+                                viewModel.openCollection(col.id)
+                            }
+                        },
+                        onCollectionLongPress = { folder ->
+                            if (uiState.isSelectionMode) {
+                                viewModel.toggleCollectionSelection(folder.collection.id)
+                            } else {
+                                collectionForActionSheet = folder
+                            }
+                        },
                         onAddBooksToCollection = { collectionForAddBooks = it },
                         onCreateSubCollection = { parent ->
                             createCollectionInitialBookId = null
@@ -738,6 +967,7 @@ fun BookshelfScreen(
                             showCreateCollectionDialog = true
                         },
                         onMoveCollection = { collectionForMove = it },
+                        onPackCollectionCbz = { viewModel.packCollectionComicFoldersToCbz(it.id) },
                         onRenameCollection = { collectionPendingRename = it },
                         onDissolveCollection = { collectionPendingDissolve = it },
                     )
@@ -828,6 +1058,14 @@ fun BookshelfScreen(
             } else {
                 null
             },
+            onPackToCbz = if (targetItem.book.format == BookFormat.COMIC_FOLDER) {
+                { viewModel.packComicFoldersToCbz(listOf(targetItem.book.id)) }
+            } else {
+                null
+            },
+            onShare = { viewModel.shareBooks(listOf(targetItem.book.id)) },
+            onExport = { requestExportBooks(listOf(targetItem.book.id)) },
+            onEnterMultiSelect = { viewModel.enterSelectionMode(targetItem.book.id) },
             onMoveToCollection = { bookForMoveToCollection = targetItem },
             onRequestDelete = { bookPendingDeletion = targetItem.book },
         )
@@ -932,6 +1170,11 @@ fun BookshelfScreen(
                 showCreateCollectionDialog = true
             },
             onMoveCollection = { collectionForMove = targetFolder.collection },
+            onPackCbz = if (targetFolder.comicFolderBookCount > 0) {
+                { viewModel.packCollectionComicFoldersToCbz(targetFolder.collection.id) }
+            } else {
+                null
+            },
             onRename = { collectionPendingRename = targetFolder.collection },
             onDissolve = { collectionPendingDissolve = targetFolder.collection },
         )
@@ -952,6 +1195,21 @@ fun BookshelfScreen(
                 createCollectionInitialBookId = targetItem.book.id
                 createCollectionParentId = activeCollection?.id
                 showCreateCollectionDialog = true
+            },
+        )
+    }
+
+    if (showBatchMoveDialog) {
+        BatchMoveBooksToCollectionDialog(
+            selectedCount = uiState.selectedBookIds.size,
+            collectionOptions = uiState.collectionHierarchyOptions,
+            onDismiss = { showBatchMoveDialog = false },
+            onSelectCollection = { targetCollectionId ->
+                showBatchMoveDialog = false
+                viewModel.moveSelectedBooksToCollection(
+                    uiState.selectedBookIds.toList(),
+                    targetCollectionId,
+                )
             },
         )
     }
@@ -1082,8 +1340,52 @@ fun BookshelfScreen(
                         openComicFolderLauncher.launch(null)
                     },
                 )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                ListItem(
+                    headlineContent = { Text("导入散图时自动打包为 CBZ") },
+                    supportingContent = { Text("在原目录直接生成 .cbz 并清理原散图文件，无需额外弹窗确认") },
+                    leadingContent = { Icon(Icons.Rounded.FolderZip, contentDescription = null) },
+                    trailingContent = {
+                        Switch(
+                            checked = uiState.settings.packComicFolderToCbz,
+                            onCheckedChange = viewModel::setPackComicFolderToCbz,
+                        )
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable {
+                        viewModel.setPackComicFolderToCbz(!uiState.settings.packComicFolderToCbz)
+                    },
+                )
             }
         }
+    }
+
+    if (showBatchDeleteConfirmDialog) {
+        val count = uiState.selectedBookIds.size
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirmDialog = false },
+            title = { Text("批量删除书籍") },
+            text = {
+                Text(
+                    "确定要删除已选中的 $count 本书籍吗？\n直连手机外部路径的漫画仅移除书架记录和缓存，不会删除原文件；应用内保存的书籍将连同缓存与书签一并清除。",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showBatchDeleteConfirmDialog = false
+                        viewModel.deleteSelectedBooks(uiState.selectedBookIds.toList())
+                    },
+                ) {
+                    Text("删除 ($count)", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirmDialog = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 
     bookPendingDeletion?.let { target ->
@@ -1114,6 +1416,142 @@ fun BookshelfScreen(
                     Text("取消")
                 }
             },
+        )
+    }
+}
+
+private fun launchSystemShareChooser(
+    context: Context,
+    payload: PreparedSharePayload,
+): Boolean {
+    if (payload.uris.isEmpty()) return false
+    val shareIntent = if (payload.uris.size == 1) {
+        Intent(Intent.ACTION_SEND).apply {
+            type = payload.mimeType
+            putExtra(Intent.EXTRA_STREAM, payload.uris.first())
+            putExtra(Intent.EXTRA_SUBJECT, payload.bookTitles.firstOrNull().orEmpty())
+            clipData = ClipData.newRawUri("shared_book", payload.uris.first())
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    } else {
+        val urisArrayList = ArrayList(payload.uris)
+        val clip = ClipData.newRawUri("shared_books", urisArrayList.first()).apply {
+            for (i in 1 until urisArrayList.size) {
+                addItem(ClipData.Item(urisArrayList[i]))
+            }
+        }
+        Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = payload.mimeType
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, urisArrayList)
+            clipData = clip
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    val chooserTitle = if (payload.uris.size == 1) {
+        "分享《${payload.bookTitles.firstOrNull() ?: "书籍"}》"
+    } else {
+        "分享 ${payload.uris.size} 本书籍"
+    }
+    val chooser = Intent.createChooser(shareIntent, chooserTitle).apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    return runCatching {
+        context.startActivity(chooser)
+        true
+    }.getOrDefault(false)
+}
+
+@Composable
+private fun BatchSelectionActionBar(
+    selectedCount: Int,
+    showPackCbz: Boolean,
+    canPackCbz: Boolean,
+    onShare: () -> Unit,
+    onExport: () -> Unit,
+    onPackCbz: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val hasSelection = selectedCount > 0
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 4.dp,
+        shadowElevation = 4.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BatchActionItem(
+                icon = Icons.Rounded.Share,
+                label = "分享",
+                enabled = hasSelection,
+                onClick = onShare,
+            )
+            BatchActionItem(
+                icon = Icons.Rounded.FileDownload,
+                label = "导出",
+                enabled = hasSelection,
+                onClick = onExport,
+            )
+            if (showPackCbz) {
+                BatchActionItem(
+                    icon = Icons.Rounded.FolderZip,
+                    label = "打包CBZ",
+                    enabled = hasSelection && canPackCbz,
+                    onClick = onPackCbz,
+                )
+            }
+            BatchActionItem(
+                icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                label = "移入书集",
+                enabled = hasSelection,
+                onClick = onMove,
+            )
+            BatchActionItem(
+                icon = Icons.Rounded.DeleteOutline,
+                label = "删除",
+                enabled = hasSelection,
+                tint = MaterialTheme.colorScheme.error,
+                onClick = onDelete,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BatchActionItem(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+    onClick: () -> Unit,
+) {
+    val effectiveTint = if (enabled) tint else tint.copy(alpha = 0.35f)
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = effectiveTint,
+            modifier = Modifier.size(22.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = effectiveTint,
+            maxLines = 1,
         )
     }
 }
@@ -1218,10 +1656,17 @@ private fun ShelfEntriesContent(
     entries: List<BookshelfEntry>,
     summaryText: String,
     isGridMode: Boolean,
+    isSelectionMode: Boolean,
+    selectedBookIds: Set<String>,
+    collectionAllBookIds: Map<String, Set<String>>,
     onOpenBook: (Book) -> Unit,
     onBookLongPress: (BookshelfBookItem) -> Unit,
     onEditMetadata: (Book) -> Unit,
     onEditTxtBook: (Book) -> Unit,
+    onPackBookToCbz: (Book) -> Unit,
+    onExportBook: (Book) -> Unit,
+    onShareBook: (Book) -> Unit,
+    onEnterMultiSelect: (Book) -> Unit,
     onMoveToCollection: (BookshelfBookItem) -> Unit,
     onRequestDeleteBook: (Book) -> Unit,
     onOpenCollection: (BookCollection) -> Unit,
@@ -1229,6 +1674,7 @@ private fun ShelfEntriesContent(
     onAddBooksToCollection: (BookCollection) -> Unit,
     onCreateSubCollection: (BookCollection) -> Unit,
     onMoveCollection: (BookCollection) -> Unit,
+    onPackCollectionCbz: (BookCollection) -> Unit,
     onRenameCollection: (BookCollection) -> Unit,
     onDissolveCollection: (BookCollection) -> Unit,
 ) {
@@ -1253,8 +1699,16 @@ private fun ShelfEntriesContent(
             ) { entry ->
                 when (entry) {
                     is BookshelfEntry.CollectionFolder -> {
+                        val colBookIds = collectionAllBookIds[entry.collection.id].orEmpty()
+                        val selectedInCol = if (isSelectionMode) {
+                            colBookIds.count { it in selectedBookIds }
+                        } else {
+                            0
+                        }
                         CollectionGridTile(
                             folder = entry,
+                            isSelectionMode = isSelectionMode,
+                            selectedBookCount = selectedInCol,
                             onOpen = { onOpenCollection(entry.collection) },
                             onLongPress = { onCollectionLongPress(entry) },
                         )
@@ -1262,6 +1716,8 @@ private fun ShelfEntriesContent(
                     is BookshelfEntry.SingleBook -> {
                         BookGridTile(
                             item = entry.item,
+                            isSelectionMode = isSelectionMode,
+                            isSelected = entry.item.book.id in selectedBookIds,
                             onOpen = { onOpenBook(entry.item.book) },
                             onLongPress = { onBookLongPress(entry.item) },
                         )
@@ -1285,12 +1741,25 @@ private fun ShelfEntriesContent(
             ) { entry ->
                 when (entry) {
                     is BookshelfEntry.CollectionFolder -> {
+                        val colBookIds = collectionAllBookIds[entry.collection.id].orEmpty()
+                        val selectedInCol = if (isSelectionMode) {
+                            colBookIds.count { it in selectedBookIds }
+                        } else {
+                            0
+                        }
                         BookshelfCollectionListCard(
                             folder = entry,
+                            isSelectionMode = isSelectionMode,
+                            selectedBookCount = selectedInCol,
                             onOpen = { onOpenCollection(entry.collection) },
                             onAddBooks = { onAddBooksToCollection(entry.collection) },
                             onCreateSubCollection = { onCreateSubCollection(entry.collection) },
                             onMoveCollection = { onMoveCollection(entry.collection) },
+                            onPackCbz = if (entry.comicFolderBookCount > 0) {
+                                { onPackCollectionCbz(entry.collection) }
+                            } else {
+                                null
+                            },
                             onRename = { onRenameCollection(entry.collection) },
                             onDissolve = { onDissolveCollection(entry.collection) },
                         )
@@ -1298,6 +1767,8 @@ private fun ShelfEntriesContent(
                     is BookshelfEntry.SingleBook -> {
                         BookshelfBookCard(
                             item = entry.item,
+                            isSelectionMode = isSelectionMode,
+                            isSelected = entry.item.book.id in selectedBookIds,
                             onOpen = { onOpenBook(entry.item.book) },
                             onEditMetadata = { onEditMetadata(entry.item.book) },
                             onEditTxt = if (entry.item.book.format == BookFormat.TXT) {
@@ -1305,6 +1776,14 @@ private fun ShelfEntriesContent(
                             } else {
                                 null
                             },
+                            onPackToCbz = if (entry.item.book.format == BookFormat.COMIC_FOLDER) {
+                                { onPackBookToCbz(entry.item.book) }
+                            } else {
+                                null
+                            },
+                            onExport = { onExportBook(entry.item.book) },
+                            onShare = { onShareBook(entry.item.book) },
+                            onEnterMultiSelect = { onEnterMultiSelect(entry.item.book) },
                             onMoveToCollection = { onMoveToCollection(entry.item) },
                             onRequestDelete = { onRequestDeleteBook(entry.item.book) },
                         )
@@ -1325,6 +1804,10 @@ private fun BooksFlatContent(
     onBookLongPress: (BookshelfBookItem) -> Unit,
     onEditMetadata: (Book) -> Unit,
     onEditTxtBook: (Book) -> Unit,
+    onPackToCbz: (Book) -> Unit,
+    onExportBook: (Book) -> Unit,
+    onShareBook: (Book) -> Unit,
+    onEnterMultiSelect: (Book) -> Unit,
     onMoveToCollection: (BookshelfBookItem) -> Unit,
     onRequestDelete: (Book) -> Unit,
 ) {
@@ -1381,6 +1864,14 @@ private fun BooksFlatContent(
                     } else {
                         null
                     },
+                    onPackToCbz = if (item.book.format == BookFormat.COMIC_FOLDER) {
+                        { onPackToCbz(item.book) }
+                    } else {
+                        null
+                    },
+                    onExport = { onExportBook(item.book) },
+                    onShare = { onShareBook(item.book) },
+                    onEnterMultiSelect = { onEnterMultiSelect(item.book) },
                     onMoveToCollection = { onMoveToCollection(item) },
                     onRequestDelete = { onRequestDelete(item.book) },
                 )
@@ -1594,6 +2085,8 @@ private fun EmptyBookshelfState(
 
 @Composable
 private fun EmptyComicShelfState(
+    packFolderToCbz: Boolean,
+    onTogglePackFolderToCbz: (Boolean) -> Unit,
     onImportComicFile: () -> Unit,
     onImportComicFolder: () -> Unit,
 ) {
@@ -1614,7 +2107,7 @@ private fun EmptyComicShelfState(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 32.dp),
+                    .padding(horizontal = 24.dp, vertical = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Surface(
@@ -1644,7 +2137,7 @@ private fun EmptyComicShelfState(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 22.sp,
                 )
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(20.dp))
                 Button(
                     onClick = onImportComicFile,
                     modifier = Modifier.fillMaxWidth(),
@@ -1663,6 +2156,34 @@ private fun EmptyComicShelfState(
                     Icon(Icons.Rounded.FolderOpen, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("导入本地图片文件夹（支持多层书集）")
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onTogglePackFolderToCbz(!packFolderToCbz) }
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "导入散图文件夹时自动打包为 CBZ",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "原目录生成 .cbz 并同步替换散图",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = packFolderToCbz,
+                        onCheckedChange = onTogglePackFolderToCbz,
+                    )
                 }
             }
         }
